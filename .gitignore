@@ -29,3 +29,6 @@ config
 .idea/
 .vscode/
 *.swp
+
+# Claude Code local instructions
+claude.MD

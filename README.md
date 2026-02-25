@@ -1,50 +1,60 @@
-# Exadata Cloud Deployment Report
+# Oracle Multi-Cloud DB Report
 
-OCI Exadata infrastructure scanner that queries Oracle Cloud Infrastructure for Exadata Cloud Service details including infrastructure capacity, VM Clusters, DB Nodes, DB Homes, Databases, and Pluggable Databases.
+OCI database infrastructure scanner that queries Oracle Cloud Infrastructure for details across all major database service types: Exadata Cloud Service, Exascale, Autonomous Database (dedicated and serverless), and Base Database systems.
 
-Supports tenancy-wide discovery, compartment subtree scans, or single infrastructure lookup. Output in text (Rich), HTML, CSV, or JSON.
+Supports tenancy-wide discovery, compartment subtree scans (by OCID or name), or single infrastructure lookup. Filter by region and database service type. Output in text (Rich), HTML, CSV, JSON, or Excel (XLSX).
 
 ## Features
 
-- **Tenancy-wide discovery** — automatically finds all Exadata infrastructures across compartments
-- **Capacity reporting** — shows total, used, and available CPU, memory, local storage, and ASM
-- **Maintenance tracking** — next/last maintenance windows with target versions
+- **Multi-service support** — Exadata Cloud Service, Exascale storage vaults, Autonomous Database (dedicated + serverless), and Base Database systems in a single scan
+- **Tenancy-wide discovery** — automatically finds all resources across all subscribed regions and compartments
+- **Type filtering** — limit collection to a specific database service type (`--type exadata|exascale|adb|basedb|all`)
+- **Region filtering** — restrict scan to a single OCI region (`--region`)
+- **Compartment name resolution** — `--compartment` accepts either an OCID or a compartment name (auto-resolves, fails if ambiguous)
+- **Capacity reporting** — total, used, and available CPU, memory, local storage, and ASM per infrastructure
+- **Maintenance tracking** — next/last maintenance windows with target versions and patching mode
 - **Infrastructure update detection** — flags available DB server and storage server updates
-- **VM Cluster details** — networking (SCAN, subnets, NSGs), GI version, licensing, storage allocation
+- **VM Cluster details** — networking (SCAN, subnets, NSGs), GI version, licensing, storage allocation, cloud provider, TDE key store type
 - **VM Cluster available updates** — lists pending OS updates, GI patches, and GI upgrades per cluster
+- **Exascale storage** — vault capacity (total/free GB), VM cluster count
+- **Autonomous Database** — Cloud AVM Clusters, Container DBs, and ADB instances with compute model (OCPU/ECPU), auto-scaling, Data Safe status, private endpoint, and connection strings
+- **Base Database systems** — patch/upgrade availability and history, custom maintenance windows, DB node inventory
 - **DB Node inventory** — hostname, IPs, fault domain, per-node CPU/memory/storage
-- **Database & PDB details** — lifecycle state, backup config, connection strings
-- **Multi-format output** — text (ANSI/Rich), self-contained HTML, CSV, JSON
-- **Parallel collection** — threaded API calls for fast data gathering
+- **Data Guard tracking** — role, protection mode, transport type, apply lag
+- **Database & PDB details** — lifecycle state, character set, encryption type, backup config, connection strings
+- **Multi-format output** — text (ANSI/Rich), self-contained HTML, CSV, JSON, Excel workbook (XLSX)
+- **Auto-named output files** — non-text formats auto-generate filenames when `--output` is omitted
+- **Parallel collection** — threaded API calls (8 workers) with progress display
 - **Flexible authentication** — OCI config file, instance principal, or resource principal
 
 ## Prerequisites
 
-### OCI SDK for Python
-
-Install dependencies:
+### Python dependencies
 
 ```sh
 pip install -r requirements.txt
 ```
 
-Requires `oci`, `click`, and `rich` (see `requirements.txt`).
+Requires `oci`, `click`, `rich`, and `openpyxl`.
 
-### OCI Configuration
+### OCI configuration
 
 A valid OCI config file (`~/.oci/config`) with at least one profile, or instance/resource principal access when running on OCI compute.
 
-### IAM Permissions
+### IAM permissions
 
 The authenticated principal needs read access to:
 
-- `cloud-exadata-infrastructures` — infrastructure details
+- `cloud-exadata-infrastructures` — infrastructure details and maintenance
 - `cloud-vm-clusters` — VM cluster details and available updates
 - `db-nodes`, `db-servers` — node inventory
 - `db-homes`, `databases`, `pluggable-databases` — database details
 - `vnics`, `subnets`, `private-ips`, `network-security-groups` — networking
-- `compartments` — for tenancy/subtree discovery
+- `compartments` — tenancy/subtree discovery
 - `maintenance-runs` — maintenance schedule
+- `autonomous-databases`, `autonomous-container-databases`, `cloud-autonomous-vm-clusters` — ADB resources
+- `db-systems` — Base Database systems
+- `subscriptions`, `dns-zones` — region discovery and networking
 
 ## Usage
 
@@ -52,23 +62,25 @@ The authenticated principal needs read access to:
 python ora-dbxchecker.py [OPTIONS]
 ```
 
-### Scan Modes
+### Scan modes
 
 | Mode | Flag | Description |
 |------|------|-------------|
 | Single infrastructure | `--ocid OCID` | Query one Exadata infrastructure by OCID |
-| Compartment subtree | `--compartment OCID` | Scan all infrastructures under a compartment tree |
-| Tenancy-wide | `--tenancy` | Scan entire tenancy (default when no `--ocid` or `--compartment`) |
+| Compartment subtree | `--compartment OCID\|NAME` | Scan all resources under a compartment (OCID or name) |
+| Tenancy-wide | `--tenancy` | Scan entire tenancy across all subscribed regions (default when no other scope is given) |
 
 ### Options
 
 | Option | Description |
 |--------|-------------|
 | `--ocid TEXT` | Exadata Infrastructure OCID to scan |
-| `--compartment TEXT` | Root compartment OCID for subtree scan |
+| `--compartment TEXT` | Root compartment OCID or name for subtree scan |
 | `--tenancy` | Scan entire tenancy |
-| `--format [text\|html\|csv\|json]` | Output format (default: `text`) |
-| `--output PATH` | Write output to file (auto-generated for html/csv/json if omitted) |
+| `--type [all\|exadata\|exascale\|adb\|basedb]` | Limit to a specific database service type (default: `all`) |
+| `--region TEXT` | Limit scan to a specific OCI region name (default: all subscribed regions) |
+| `--format [text\|html\|csv\|json\|xlsx]` | Output format (default: `text`) |
+| `--output PATH` | Write output to file; relative paths only. Auto-generated for html/csv/json/xlsx if omitted |
 | `--nodbinfo` | Skip DB Home, Database, and PDB collection |
 | `--profile TEXT` | OCI config profile name (default: `DEFAULT`) |
 | `--auth [config\|instance_principal\|resource_principal]` | Authentication method (default: `config`) |
@@ -79,51 +91,75 @@ python ora-dbxchecker.py [OPTIONS]
 ### Examples
 
 ```sh
-# Scan a single infrastructure (text output to terminal)
+# Scan a single Exadata infrastructure (text output to terminal)
 python ora-dbxchecker.py --ocid ocid1.cloudexadatainfrastructure.oc1...
 
-# Scan entire tenancy, HTML report
+# Scan entire tenancy, HTML report (auto-named file)
 python ora-dbxchecker.py --tenancy --format html
 
-# Scan compartment subtree, CSV export to specific file
+# Scan compartment subtree by name, Excel report
+python ora-dbxchecker.py --compartment "Prod Databases" --format xlsx
+
+# Scan compartment subtree by OCID, CSV export to specific file
 python ora-dbxchecker.py --compartment ocid1.compartment.oc1... --format csv --output report.csv
 
-# JSON output using a named profile, skip database details
-python ora-dbxchecker.py --tenancy --format json --profile PROD --nodbinfo
+# Autonomous Databases only, across entire tenancy, JSON output
+python ora-dbxchecker.py --tenancy --type adb --format json
 
-# Instance principal auth (from OCI compute)
+# Base Database systems in a specific region only
+python ora-dbxchecker.py --tenancy --type basedb --region eu-frankfurt-1
+
+# Exadata only, skip database details (faster), named profile
+python ora-dbxchecker.py --tenancy --type exadata --nodbinfo --profile PROD --format xlsx
+
+# Instance principal auth (from OCI compute), full tenancy HTML report
 python ora-dbxchecker.py --tenancy --auth instance_principal --format html
 ```
 
-## Output Formats
+## Output formats
 
 ### Text (default)
 
-Rich terminal output with colored panels, tables, and tree views. Infrastructure and capacity summary, VM cluster details, DB node tables, and database trees with connection strings.
+Rich terminal output with colored panels, tables, and tree views. Covers infrastructure and capacity summaries, VM cluster details, DB node tables, and database trees with connection strings. State values are color-coded: green (available/healthy), red (stopped/failed/terminated), yellow (transitional).
 
 ### HTML
 
-Self-contained HTML file with embedded CSS. Includes collapsible database sections, color-coded states, and a summary table for multi-infrastructure scans.
+Self-contained HTML file with embedded CSS. Includes color-coded state indicators, connection strings, update availability, and a summary table for multi-infrastructure scans. Sections for each service type are rendered when data is available.
 
 ### CSV
 
-Flat record-oriented format with a `RecordType` discriminator column:
+Flat record-oriented format with a `RecordType` discriminator in column 1:
 
 | RecordType | Content |
 |------------|---------|
-| `INFRA` | Infrastructure details |
+| `INFRA` | Infrastructure details (name, shape, compute/storage counts, versions) |
 | `CAPACITY` | CPU, memory, storage capacity (total/used/available) |
 | `MAINTENANCE` | Next/last maintenance window details |
-| `VM_CLUSTER` | VM cluster configuration |
+| `VM_CLUSTER` | VM cluster configuration (SCAN, subnets, NSGs, versions, licensing) |
 | `VM_UPDATE` | Available OS/GI updates per VM cluster |
 | `DB_NODE` | DB node details per VM cluster |
 | `DB_HOME` | DB home name and version |
-| `DATABASE` | Database details with connection strings (JSON) |
-| `PDB` | Pluggable database details with connection strings (JSON) |
+| `DATABASE` | Database details including connection strings (JSON) |
+| `PDB` | Pluggable database details including connection strings (JSON) |
 
 ### JSON
 
-Full data model serialized via `dataclasses.asdict()`. Suitable for programmatic consumption and further processing.
+Full data model serialized via `dataclasses.asdict()`. Datetimes rendered as ISO strings. Suitable for programmatic consumption and further processing.
+
+### XLSX (Excel)
+
+Multi-sheet Excel workbook with auto-filters, bold headers, and color-coded state cells. Sheets are created conditionally based on which resource types are found:
+
+| Sheet | Content |
+|-------|---------|
+| Infrastructure | Exadata infrastructure and capacity |
+| VM Clusters | VM cluster details and available updates |
+| DB Details | DB homes, databases, and PDBs |
+| Exascale | Exascale storage vaults and VM clusters |
+| Autonomous DB | Cloud AVM Clusters, Container DBs, and ADB instances |
+| Base Database | Base DB systems with patch/upgrade status |
+| Base DB Nodes | Node details for Base Database systems |
+| Base DB Patches | Available patches and upgrade history |
 
 ## License
 

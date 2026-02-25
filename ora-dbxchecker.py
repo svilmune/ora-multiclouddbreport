@@ -161,6 +161,22 @@ THEME = Theme({
 })
 
 # ---------------------------------------------------------------------------
+# Legacy Exadata shape detection
+# ---------------------------------------------------------------------------
+
+# Fixed-shape name fragments (Quarter/Half/Full rack patterns, including X8 variants)
+_LEGACY_SHAPE_FRAGMENTS = (
+    "quarter", "half", "full",           # Quarter1/2, Half1/2, Full1/2
+    "x8.quarter", "x8.half", "x8.full", # explicit X8 variants
+)
+
+
+def _is_legacy_shape(shape: str) -> bool:
+    """Return True if shape is an old fixed-capacity Exadata (Quarter/Half/Full rack)."""
+    return any(frag in shape.lower() for frag in _LEGACY_SHAPE_FRAGMENTS)
+
+
+# ---------------------------------------------------------------------------
 # Data Models
 # ---------------------------------------------------------------------------
 
@@ -311,6 +327,7 @@ class ExadataInfrastructure:
     next_maintenance: Optional[MaintenanceInfo] = None
     last_maintenance: Optional[MaintenanceInfo] = None
     vm_clusters: list[VMCluster] = field(default_factory=list)
+    notes: str = ""
 
 # ---------------------------------------------------------------------------
 # Extended Data Models — Exascale, Autonomous DB, Base Database
@@ -694,13 +711,15 @@ def discover_infrastructures(db_client, compartment_ids: list[str], console: Con
 
 class ExadataCollector:
     def __init__(self, db_client, net_client, identity_client,
-                 dns_client=None, tmc_client=None, skip_db_info: bool = False):
+                 dns_client=None, tmc_client=None, skip_db_info: bool = False,
+                 comp_name_map: dict | None = None):
         self.db = db_client
         self.net = net_client
         self.identity = identity_client
         self.dns = dns_client
         self.tmc = tmc_client
         self.skip_db_info = skip_db_info
+        self._comp_name_map: dict = comp_name_map or {}
         self._subnet_cache: dict[str, SubnetInfo] = {}
         self._zone_name_cache: dict[str, str] = {}
         self._sub_name_cache: dict[str, str] = {}
@@ -776,13 +795,14 @@ class ExadataCollector:
         resp = self.db.get_cloud_exadata_infrastructure(infra_id)
         d = resp.data
 
-        # Resolve compartment name
-        comp_name = ""
-        try:
-            comp_resp = self.identity.get_compartment(compartment_id)
-            comp_name = comp_resp.data.name
-        except oci.exceptions.ServiceError:
-            comp_name = compartment_id
+        # Resolve compartment name — use cached map when available (avoids per-infra API call)
+        if compartment_id in self._comp_name_map:
+            comp_name = self._comp_name_map[compartment_id]
+        else:
+            try:
+                comp_name = self.identity.get_compartment(compartment_id).data.name
+            except oci.exceptions.ServiceError:
+                comp_name = compartment_id
 
         contacts = "N/A"
         if d.customer_contacts:
@@ -825,6 +845,28 @@ class ExadataCollector:
             compartment_id=compartment_id,
             cloud_exadata_infrastructure_id=infra_id,
         )
+
+        # Fallback for legacy fixed-shape Exadata: the infra-ID filter may miss old clusters.
+        if not vm_clusters_resp.data and _is_legacy_shape(infra.shape):
+            log.debug(
+                "No VM clusters found via infra filter for legacy shape %s; retrying without filter",
+                infra.shape,
+            )
+            all_vms = list_call_get_all_results(
+                self.db.list_cloud_vm_clusters,
+                compartment_id=compartment_id,
+            )
+            matched = [
+                vm for vm in all_vms.data
+                if getattr(vm, "cloud_exadata_infrastructure_id", None) == infra_id
+            ]
+            vm_clusters_resp = type("_R", (), {"data": matched})()
+
+        if not vm_clusters_resp.data and _is_legacy_shape(infra.shape):
+            infra.notes = (
+                f"No VM clusters found for legacy shape '{infra.shape}'. "
+                "OCI may not expose cloud VM cluster details for this infrastructure generation."
+            )
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             futures = [
@@ -1424,6 +1466,10 @@ def _capacity_summary(infra: ExadataInfrastructure) -> dict:
     except (ValueError, TypeError):
         pass
 
+    capacity_note = ""
+    if avail_cpu is None and _is_legacy_shape(infra.shape):
+        capacity_note = "Capacity metrics not available for legacy fixed-shape Exadata"
+
     return {
         "cpu_label": cpu_label,
         "total_cpu": infra.max_cpu_count,
@@ -1438,6 +1484,7 @@ def _capacity_summary(infra: ExadataInfrastructure) -> dict:
         "total_asm_tb": total_asm_tb,
         "used_asm_tb": used_asm_tb,
         "avail_asm_tb": avail_asm_tb,
+        "capacity_note": capacity_note,
     }
 
 
@@ -2272,6 +2319,14 @@ def _render_infra_text(infra: ExadataInfrastructure, console: Console):
 
     console.print(Panel(tbl, title=f"[bold blue]{infra.name}[/bold blue]", border_style="blue"))
 
+    # Advisory note for legacy shapes
+    if infra.notes:
+        console.print(Panel(
+            Text(infra.notes, style="bold yellow"),
+            title="[bold yellow]Advisory[/bold yellow]",
+            border_style="yellow",
+        ))
+
     # Capacity Available table
     cap = _capacity_summary(infra)
     cap_tbl = Table(title="Capacity Available", show_header=True, header_style="bold cyan")
@@ -2293,6 +2348,13 @@ def _render_infra_text(infra: ExadataInfrastructure, console: Console):
                      Text(_fmt_num(cap["avail_local_gb"]), style=_avail_style(cap["avail_local_gb"])))
     cap_tbl.add_row("ASM Storage (TB)", _fmt_num(cap["total_asm_tb"]), _fmt_num(cap["used_asm_tb"]),
                      Text(_fmt_num(cap["avail_asm_tb"]), style=_avail_style(cap["avail_asm_tb"])))
+
+    if cap.get("capacity_note"):
+        console.print(Panel(
+            Text(cap["capacity_note"], style="yellow"),
+            title="[yellow]Capacity Note[/yellow]",
+            border_style="yellow",
+        ))
 
     console.print(Panel(cap_tbl, border_style="green"))
 
@@ -3015,6 +3077,10 @@ def _render_infra_html(infra: ExadataInfrastructure, buf: io.StringIO):
 
     buf.write('    </table>\n')
 
+    # Advisory note for legacy shapes
+    if infra.notes:
+        buf.write(f'    <div class="warning">{html.escape(infra.notes)}</div>\n')
+
     # Capacity Available table
     cap = _capacity_summary(infra)
 
@@ -3044,6 +3110,9 @@ def _render_infra_html(infra: ExadataInfrastructure, buf: io.StringIO):
               f'<td>{html.escape(_fmt_num(cap["used_asm_tb"]))}</td>'
               f'<td class="{_avail_class(cap["avail_asm_tb"])}">{html.escape(_fmt_num(cap["avail_asm_tb"]))}</td></tr>\n')
     buf.write('    </table>\n')
+
+    if cap.get("capacity_note"):
+        buf.write(f'    <div class="warning">{html.escape(cap["capacity_note"])}</div>\n')
 
     buf.write('  </div>\n')
 
@@ -3230,6 +3299,7 @@ def _emit_html_header(buf: io.StringIO):
   .state-available { color: #16a34a; font-weight: 700; }
   .state-stopped { color: #dc2626; font-weight: 700; }
   .state-other { color: #d97706; font-weight: 700; }
+  .warning { background: #fffbeb; border: 1px solid #fcd34d; border-radius: 4px; color: #92400e; font-weight: 600; padding: 8px 14px; margin: 10px 0; }
   .node-detail { display: inline-block; background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 4px; padding: 3px 8px; margin: 2px 4px 2px 0; font-size: 0.92em; color: #0c4a6e; }
   .conn-string { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 0.85em; word-break: break-all; background: #f8fafc; border: 1px solid #e2e8f0; padding: 3px 6px; border-radius: 3px; display: flex; align-items: flex-start; gap: 6px; margin: 2px 0; }
   .conn-string span { flex: 1; }
@@ -3309,7 +3379,7 @@ def render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
         f"# Exadata Cloud Deployment Report - CSV Export",
         f"# Generated: {now}",
         "# RecordType column identifies the row type.",
-        "# INFRA / CAPACITY / MAINTENANCE / VM_CLUSTER / VM_UPDATE / DB_NODE / DB_HOME / DATABASE / PDB",
+        "# INFRA / NOTE / CAPACITY / MAINTENANCE / VM_CLUSTER / VM_UPDATE / DB_NODE / DB_HOME / DATABASE / PDB",
     ]:
         fh.write(line + "\n")
 
@@ -3327,6 +3397,9 @@ def render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
                           infra.db_server_version, infra.monthly_db_server_version,
                           infra.monthly_storage_server_version,
                           infra.availability_domain, infra.subscription_id])
+
+        if infra.notes:
+            writer.writerow(["NOTE", infra.name, infra.notes])
 
         # Maintenance rows
         for label, maint in [("NEXT", infra.next_maintenance), ("LAST", infra.last_maintenance)]:
@@ -3494,6 +3567,7 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
         "Customer Contacts", "Avail. CPUs", "Avail. Memory (GB)", "Avail. Storage (TB)",
         "Next Maint. Date", "Next Maint. Type", "Next Maint. State",
         "Last Maint. Date", "Last Maint. State",
+        "Notes",
     ]
     infra_widths = [
         16, 25, 20, 18, 20, 20, 12,
@@ -3501,6 +3575,7 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
         22, 12, 18, 18,
         16, 16, 16,
         16, 16,
+        40,
     ]
     for col, h in enumerate(infra_headers, 1):
         hdr_cell(ws_infra, 1, col, h)
@@ -3535,6 +3610,7 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             nm.lifecycle_state if nm else "N/A",
             lm.time_scheduled if lm else "N/A",
             lm.lifecycle_state if lm else "N/A",
+            infra.notes or "",
         ]
         for col, v in enumerate(vals, 1):
             data_cell(ws_infra, row, col, v, fill_hex=alt)
@@ -4236,7 +4312,8 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             r_db, r_net, r_id, r_dns, r_tmc = build_region_clients(oci_config, oci_signer, region)
             collector = ExadataCollector(r_db, r_net, r_id,
                                          dns_client=r_dns, tmc_client=r_tmc,
-                                         skip_db_info=nodbinfo)
+                                         skip_db_info=nodbinfo,
+                                         comp_name_map=comp_name_map)
 
             if db_type in ("all", "exadata"):
                 infra_refs = discover_infrastructures(r_db, compartment_ids, err_console)
