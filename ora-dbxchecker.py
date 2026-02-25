@@ -1,0 +1,4348 @@
+#!/usr/bin/env python3
+"""
+ora-dbxchecker.py — Exadata Cloud Deployment Report
+=====================================================
+
+Queries OCI for Exadata Cloud Infrastructure details including VM Clusters,
+DB Nodes, DB Homes, Databases, and Pluggable Databases.
+
+Collected data per resource
+---------------------------
+  Infrastructure   shape, compute/storage nodes, server versions, capacity,
+                   availability domain, subscription, maintenance schedule
+  VM Cluster       GI version, OCPUs, memory, storage, SCAN/NSG/subnet info,
+                   availability domain, cloud provider(s), TDE key store,
+                   zone, subscription, available OS/GI updates
+  DB Node          hostname, IPs, CPUs, memory, local storage, fault domain
+  Database         unique name, character set, Data Guard role/mode/lag,
+                   encryption key management, backup config, connection strings
+  PDB              open mode, per-node open modes (RAC), restricted flag,
+                   encryption, connection strings
+
+Requirements
+------------
+  Python  : 3.10+
+  Packages: oci>=2.120.0  click>=8.0  rich>=13.0  openpyxl>=3.1
+
+  Install:
+    python3 -m venv virtual
+    source virtual/bin/activate        # Windows: virtual\\Scripts\\activate
+    pip install -r requirements.txt
+
+  OCI config (~/.oci/config) must contain a valid profile with:
+    - user, fingerprint, key_file, tenancy, region
+  Run 'oci setup config' to generate it if needed.
+
+Authentication
+--------------
+  --auth config               ~/.oci/config file  (default)
+  --auth instance_principal   OCI compute instance with attached IAM policy
+  --auth resource_principal   OCI Functions / container resource principal
+
+  Required IAM permissions (read-only):
+    Allow group <group> to inspect cloud-exadata-infrastructures in tenancy
+    Allow group <group> to inspect cloud-vmclusters in tenancy
+    Allow group <group> to inspect db-nodes in tenancy
+    Allow group <group> to inspect db-homes in tenancy
+    Allow group <group> to inspect databases in tenancy
+    Allow group <group> to inspect pluggable-databases in tenancy
+    Allow group <group> to inspect vnics in tenancy
+    Allow group <group> to inspect subnets in tenancy
+    Allow group <group> to inspect network-security-groups in tenancy
+    Allow group <group> to inspect dns-zones in tenancy
+    Allow group <group> to inspect subscriptions in tenancy
+
+Usage
+-----
+  # Single infrastructure by OCID
+  python3 ora-dbxchecker.py --ocid ocid1.cloudexadatainfrastructure.oc1...
+
+  # All infras in a compartment subtree
+  python3 ora-dbxchecker.py --compartment ocid1.compartment.oc1...
+
+  # Full tenancy scan (default when no scope given)
+  python3 ora-dbxchecker.py --tenancy
+
+  # Output formats  (default: text to stdout; html/csv/json/xlsx auto-name file)
+  python3 ora-dbxchecker.py --tenancy --format html
+  python3 ora-dbxchecker.py --tenancy --format csv  --output report.csv
+  python3 ora-dbxchecker.py --tenancy --format json --output report.json
+  python3 ora-dbxchecker.py --tenancy --format xlsx --output report.xlsx
+
+  # Skip DB Home / Database / PDB collection (faster)
+  python3 ora-dbxchecker.py --tenancy --nodbinfo
+
+  # Use a named OCI config profile
+  python3 ora-dbxchecker.py --tenancy --profile MYPROFILE
+
+Options
+-------
+  --ocid TEXT          Single Exadata Infrastructure OCID
+  --compartment TEXT   Scan compartment subtree
+  --tenancy            Scan entire tenancy
+  --format             text | html | csv | json | xlsx  (default: text)
+  --output PATH        Write output to file (auto-named when omitted for
+                       html/csv/json)
+  --nodbinfo           Skip DB/PDB collection
+  --profile TEXT       OCI config profile name  (default: DEFAULT)
+  --auth TEXT          config | instance_principal | resource_principal
+  --quiet              Suppress progress output
+  --debug              Enable debug logging
+  -h, --help           Show Click help
+
+Author:  Simo Vilmunen
+Version: 2.1
+"""
+
+from __future__ import annotations
+
+import csv
+import html
+import io
+import json
+import logging
+import os
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field, asdict
+from datetime import datetime
+from typing import Optional
+
+import click
+import oci
+from oci.pagination import list_call_get_all_results
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
+from rich.table import Table
+from rich.text import Text
+from rich.tree import Tree
+from rich.theme import Theme
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+log = logging.getLogger("ora-dbxchecker")
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+DATE_FORMAT = "%d-%b-%Y"
+MAX_WORKERS = 8
+
+GOOD_STATES = {"AVAILABLE", "READ_WRITE"}
+BAD_STATES = {"STOPPED", "TERMINATED", "FAILED"}
+
+# Backup window slot → human-readable UTC time range
+BACKUP_SLOT_MAP: dict[str, str] = {
+    "SLOT_ONE":    "00:00-02:00 UTC",
+    "SLOT_TWO":    "02:00-04:00 UTC",
+    "SLOT_THREE":  "04:00-06:00 UTC",
+    "SLOT_FOUR":   "06:00-08:00 UTC",
+    "SLOT_FIVE":   "08:00-10:00 UTC",
+    "SLOT_SIX":    "10:00-12:00 UTC",
+    "SLOT_SEVEN":  "12:00-14:00 UTC",
+    "SLOT_EIGHT":  "14:00-16:00 UTC",
+    "SLOT_NINE":   "16:00-18:00 UTC",
+    "SLOT_TEN":    "18:00-20:00 UTC",
+    "SLOT_ELEVEN": "20:00-22:00 UTC",
+    "SLOT_TWELVE": "22:00-00:00 UTC",
+}
+
+# Rich theme for state colouring
+THEME = Theme({
+    "state.good": "bold green",
+    "state.bad": "bold red",
+    "state.other": "bold yellow",
+    "info.label": "bold cyan",
+    "info.dim": "dim",
+})
+
+# ---------------------------------------------------------------------------
+# Data Models
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PDB:
+    name: str = "N/A"
+    lifecycle_state: str = "N/A"
+    open_mode: str = "N/A"
+    is_restricted: str = "N/A"
+    node_open_modes: str = "N/A"        # RAC per-node open modes
+    encryption: str = "N/A"            # OCI KMS or N/A (inherits from CDB)
+    connection_strings: dict = field(default_factory=dict)
+
+
+@dataclass
+class Database:
+    name: str = "N/A"
+    db_id: str = ""
+    db_unique_name: str = "N/A"
+    lifecycle_state: str = "N/A"
+    character_set: str = "N/A"         # char / nchar combined
+    dg_role: str = "N/A"               # Data Guard role (PRIMARY/STANDBY/None)
+    dg_protection_mode: str = "N/A"
+    dg_transport_type: str = "N/A"
+    dg_apply_lag: str = "N/A"
+    encryption: str = "N/A"            # Oracle-managed / OCI KMS / External: <wallet>
+    backup_enabled: str = "N/A"
+    full_backup_day: str = "N/A"
+    backup_window: str = "N/A"          # incremental backup time slot
+    full_backup_window: str = "N/A"     # full backup time slot
+    recovery_window_days: str = "N/A"   # retention in days
+    backup_destination: str = "N/A"     # comma-separated destination types
+    data_storage_gb: str = "N/A"        # DATA diskgroup alloc (ExaDB-XS only)
+    reco_storage_gb: str = "N/A"        # RECO diskgroup alloc (ExaDB-XS only)
+    redo_storage_gb: str = "N/A"        # Redo log storage (ExaDB-XS only)
+    connection_strings: dict = field(default_factory=dict)
+    pdbs: list[PDB] = field(default_factory=list)
+
+
+@dataclass
+class DBHome:
+    name: str = "N/A"
+    db_version: str = "N/A"
+    databases: list[Database] = field(default_factory=list)
+
+
+@dataclass
+class DBNode:
+    hostname: str = "N/A"
+    client_ip: str = "N/A"
+    backup_ip: str = "N/A"
+    lifecycle_state: str = "N/A"
+    memory_size_in_gbs: str = "N/A"
+    db_node_storage_size_in_gbs: str = "N/A"
+    cpu_core_count: str = "N/A"
+    fault_domain: str = "N/A"
+
+
+@dataclass
+class SubnetInfo:
+    name: str = "N/A"
+    cidr_block: str = "N/A"
+
+
+@dataclass
+class VMClusterUpdate:
+    description: str = "N/A"
+    version: str = "N/A"
+    update_type: str = "N/A"       # OS_UPDATE, GI_PATCH, GI_UPGRADE
+    time_released: str = "N/A"
+    lifecycle_state: str = "N/A"   # AVAILABLE, SUCCESS, IN_PROGRESS, FAILED
+
+
+@dataclass
+class VMCluster:
+    name: str = "N/A"
+    vm_cluster_id: str = ""
+    compartment_id: str = ""
+    system_version: str = "N/A"
+    lifecycle_state: str = "N/A"
+    cpu_core_count: str = "N/A"
+    memory_gb: str = "N/A"
+    license_model: str = "N/A"
+    data_storage_pct: str = "N/A"
+    scan_dns_name: str = "N/A"
+    scan_ips: str = "N/A"
+    scan_port: str = "N/A"
+    scan_tls_port: str = "N/A"
+    nsg_ids: str = "N/A"
+    cluster_hostname: str = "N/A"
+    cluster_storage_size_tb: str = "N/A"
+    gi_version: str = "N/A"
+    time_created: str = "N/A"
+    ocpu_count: str = "N/A"
+    node_count: str = "N/A"
+    db_node_storage_size_in_gbs: str = "N/A"
+    compute_model: str = "N/A"
+    availability_domain: str = "N/A"
+    zone_id: str = "N/A"
+    subscription_id: str = "N/A"
+    cloud_providers: str = "OCI (native)"
+    tde_key_store_type: str = "N/A"
+    client_subnet: SubnetInfo = field(default_factory=SubnetInfo)
+    backup_subnet: SubnetInfo = field(default_factory=SubnetInfo)
+    db_nodes: list[DBNode] = field(default_factory=list)
+    db_homes: list[DBHome] = field(default_factory=list)
+    available_updates: list[VMClusterUpdate] = field(default_factory=list)
+
+
+@dataclass
+class MaintenanceInfo:
+    display_name: str = "N/A"
+    time_scheduled: str = "N/A"
+    maintenance_type: str = "N/A"
+    maintenance_subtype: str = "N/A"
+    patching_mode: str = "N/A"
+    lifecycle_state: str = "N/A"
+    target_db_server_version: str = "N/A"
+    target_storage_server_version: str = "N/A"
+
+
+@dataclass
+class ExadataInfrastructure:
+    name: str = "N/A"
+    region: str = "N/A"
+    infra_id: str = ""
+    compartment_id: str = ""
+    compartment_name: str = ""
+    shape: str = "N/A"
+    compute_count: str = "N/A"
+    max_cpu_count: str = "N/A"
+    storage_count: str = "N/A"
+    storage_size_tb: str = "N/A"
+    storage_server_version: str = "N/A"
+    customer_contacts: str = "N/A"
+    time_created: str = "N/A"
+    cpu_count: str = "N/A"
+    compute_model: str = "N/A"
+    memory_size_in_gbs: str = "N/A"
+    max_memory_in_gbs: str = "N/A"
+    db_node_storage_size_in_gbs: str = "N/A"
+    max_db_node_storage_in_gbs: str = "N/A"
+    db_server_version: str = "N/A"
+    monthly_db_server_version: str = "N/A"
+    monthly_storage_server_version: str = "N/A"
+    availability_domain: str = "N/A"
+    subscription_id: str = "N/A"
+    next_maintenance: Optional[MaintenanceInfo] = None
+    last_maintenance: Optional[MaintenanceInfo] = None
+    vm_clusters: list[VMCluster] = field(default_factory=list)
+
+# ---------------------------------------------------------------------------
+# Extended Data Models — Exascale, Autonomous DB, Base Database
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ExascaleVmCluster:
+    name: str = ""
+    vm_cluster_id: str = ""
+    compartment_id: str = ""
+    compartment_name: str = ""
+    vault_id: str = ""
+    lifecycle_state: str = "N/A"
+    cpu_core_count: str = "N/A"
+    memory_gb: str = "N/A"
+    node_count: str = "N/A"
+    gi_version: str = "N/A"
+    system_version: str = "N/A"
+    time_created: str = "N/A"
+    db_homes: list = field(default_factory=list)
+
+
+@dataclass
+class ExascaleStorageVault:
+    name: str = ""
+    region: str = "N/A"
+    vault_id: str = ""
+    compartment_id: str = ""
+    compartment_name: str = ""
+    availability_domain: str = "N/A"
+    lifecycle_state: str = "N/A"
+    total_storage_gb: str = "N/A"
+    free_storage_gb: str = "N/A"
+    vm_cluster_count: str = "N/A"
+    time_created: str = "N/A"
+    vm_clusters: list = field(default_factory=list)
+
+
+@dataclass
+class AutonomousContainerDB:
+    name: str = ""
+    container_id: str = ""
+    compartment_id: str = ""
+    compartment_name: str = ""
+    lifecycle_state: str = "N/A"
+    db_version: str = "N/A"
+    compute_model: str = "N/A"
+    available_cpus: str = "N/A"
+    total_cpus: str = "N/A"
+    time_created: str = "N/A"
+    avm_cluster_id: str = ""
+    databases: list = field(default_factory=list)
+
+
+@dataclass
+class AutonomousDB:
+    name: str = ""
+    region: str = "N/A"
+    db_id: str = ""
+    db_name: str = ""
+    compartment_id: str = ""
+    compartment_name: str = ""
+    db_workload: str = "N/A"
+    lifecycle_state: str = "N/A"
+    db_version: str = "N/A"
+    # Compute — cpu_core_count is OCPU; compute_count is ECPU
+    cpu_core_count: str = "N/A"
+    compute_count: str = "N/A"
+    compute_model: str = "N/A"
+    # Storage
+    data_storage_size_in_tbs: str = "N/A"
+    allocated_storage_tbs: str = "N/A"
+    is_auto_scaling_enabled: bool = False
+    is_auto_scaling_for_storage_enabled: bool = False
+    # Licensing
+    is_dedicated: bool = False
+    license_model: str = "N/A"
+    # Backup
+    backup_retention_days: str = "N/A"
+    backup_destination: str = "N/A"
+    # Network
+    subnet_id: str = ""
+    subnet_name: str = "N/A"
+    private_endpoint: str = "N/A"
+    private_endpoint_ip: str = "N/A"
+    # Access
+    is_mtls_connection_required: bool = True
+    is_access_control_enabled: bool = False
+    # Maintenance
+    maintenance_schedule_type: str = "N/A"
+    time_maintenance_begin: str = "N/A"
+    time_maintenance_end: str = "N/A"
+    # Data Safe & Encryption
+    data_safe_status: str = "N/A"
+    encryption_type: str = "ORACLE_MANAGED"
+    # Connection strings
+    connection_strings: dict = field(default_factory=dict)
+    # Meta
+    time_created: str = "N/A"
+    container_id: str = ""
+
+
+@dataclass
+class CloudAutonomousVmCluster:
+    name: str = ""
+    region: str = "N/A"
+    avm_cluster_id: str = ""
+    compartment_id: str = ""
+    compartment_name: str = ""
+    exadata_infra_id: str = ""
+    lifecycle_state: str = "N/A"
+    cpu_core_count: str = "N/A"
+    memory_size_in_gbs: str = "N/A"
+    available_cpus: str = "N/A"
+    time_created: str = "N/A"
+    containers: list = field(default_factory=list)
+
+
+@dataclass
+class DBNodeInfo:
+    hostname: str = "N/A"
+    lifecycle_state: str = "N/A"
+    fault_domain: str = "N/A"
+    cpu_core_count: str = "N/A"
+    memory_size_in_gbs: str = "N/A"
+    ip_address: str = "N/A"
+    backup_ip_address: str = "N/A"
+    software_storage_gb: str = "N/A"
+
+
+@dataclass
+class BaseDBPatch:
+    version: str = "N/A"
+    description: str = "N/A"
+    patch_type: str = "N/A"
+    last_action: str = "N/A"
+    available_actions: str = "N/A"
+    time_released: str = "N/A"
+
+
+@dataclass
+class BaseDBPatchHistory:
+    patch_id: str = ""
+    patch_type: str = "N/A"
+    description: str = "N/A"
+    action: str = "N/A"
+    lifecycle_state: str = "N/A"
+    time_started: str = "N/A"
+    time_ended: str = "N/A"
+
+
+@dataclass
+class BaseDBUpgrade:
+    component: str = "N/A"
+    os_version: str = "N/A"
+    gi_version: str = "N/A"
+
+
+@dataclass
+class BaseDBUpgradeHistory:
+    action: str = "N/A"
+    lifecycle_state: str = "N/A"
+    time_started: str = "N/A"
+    time_ended: str = "N/A"
+
+
+@dataclass
+class BaseDBSystem:
+    name: str = ""
+    region: str = "N/A"
+    system_id: str = ""
+    compartment_id: str = ""
+    compartment_name: str = ""
+    shape: str = "N/A"
+    lifecycle_state: str = "N/A"
+    availability_domain: str = "N/A"
+    cpu_core_count: str = "N/A"
+    memory_size_in_gbs: str = "N/A"
+    node_count: str = "N/A"
+    hostname: str = "N/A"
+    domain: str = "N/A"
+    scan_dns_name: str = "N/A"
+    database_edition: str = "N/A"
+    license_model: str = "N/A"
+    data_storage_size_in_gbs: str = "N/A"
+    reco_storage_size_in_gbs: str = "N/A"
+    time_zone: str = "N/A"
+    storage_volume_performance_mode: str = "N/A"
+    subnet_name: str = "N/A"
+    maintenance_preference: str = "N/A"
+    maintenance_patching_mode: str = "N/A"
+    maintenance_window_schedule: str = "N/A"
+    time_created: str = "N/A"
+    db_homes: list = field(default_factory=list)
+    db_nodes: list = field(default_factory=list)
+    available_patches: list = field(default_factory=list)
+    patch_history: list = field(default_factory=list)
+    available_upgrades: list = field(default_factory=list)
+    upgrade_history: list = field(default_factory=list)
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _s(val) -> str:
+    """Coerce an OCI response value to a display string."""
+    if val is None:
+        return "N/A"
+    return str(val)
+
+
+def _format_date(raw: Optional[str | datetime]) -> str:
+    if raw is None:
+        return "N/A"
+    if isinstance(raw, datetime):
+        return raw.strftime(DATE_FORMAT)
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return dt.strftime(DATE_FORMAT)
+    except (ValueError, TypeError):
+        return "N/A"
+
+
+def _fmt_maintenance_window(mw) -> tuple[str, str, str]:
+    """Return (preference, patching_mode, schedule_summary) from a MaintenanceWindow object."""
+    if mw is None:
+        return "N/A", "N/A", "N/A"
+    preference = _s(getattr(mw, "preference", None))
+    patching_mode = _s(getattr(mw, "patching_mode", None))
+    if preference in ("NO_PREFERENCE", "N/A"):
+        return preference, patching_mode, "N/A"
+    # Build a readable schedule summary for CUSTOM_PREFERENCE
+    parts = []
+    months = getattr(mw, "months", None) or []
+    if months:
+        parts.append("months=" + ",".join(getattr(m, "name", str(m)) for m in months))
+    weeks = getattr(mw, "weeks_of_month", None) or []
+    if weeks:
+        parts.append("weeks=" + ",".join(str(w) for w in weeks))
+    days = getattr(mw, "days_of_week", None) or []
+    if days:
+        parts.append("days=" + ",".join(getattr(d, "name", str(d)) for d in days))
+    hours = getattr(mw, "hours_of_day", None) or []
+    if hours:
+        parts.append("hours=" + ",".join(f"{h:02d}:00" for h in hours))
+    lead = getattr(mw, "lead_time_in_weeks", None)
+    if lead is not None:
+        parts.append(f"lead={lead}w")
+    return preference, patching_mode, ("  ".join(parts) if parts else "N/A")
+
+
+def _state_style(state: str) -> str:
+    """Return Rich style name for a lifecycle state."""
+    if state in GOOD_STATES:
+        return "state.good"
+    if state in BAD_STATES:
+        return "state.bad"
+    return "state.other"
+
+
+def _state_css_class(state: str) -> str:
+    if state in GOOD_STATES:
+        return "state-available"
+    if state in BAD_STATES:
+        return "state-stopped"
+    return "state-other"
+
+
+# ---------------------------------------------------------------------------
+# OCI Authentication
+# ---------------------------------------------------------------------------
+
+def build_region_clients(config: dict, signer, region: str):
+    """Create OCI clients pointed at a specific region."""
+    region_config = {**config, "region": region}
+    kwargs = {"config": region_config, "retry_strategy": oci.retry.DEFAULT_RETRY_STRATEGY}
+    if signer:
+        kwargs["signer"] = signer
+    return (
+        oci.database.DatabaseClient(**kwargs),
+        oci.core.VirtualNetworkClient(**kwargs),
+        oci.identity.IdentityClient(**kwargs),
+        oci.dns.DnsClient(**kwargs),
+        oci.tenant_manager_control_plane.SubscriptionClient(**kwargs),
+    )
+
+
+def build_oci_clients(profile: str, auth_type: str):
+    """Return (config_dict, signer, db_client, network_client, identity_client, dns_client, tmc_client)."""
+    signer = None
+
+    if auth_type == "instance_principal":
+        signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+        config = {"tenancy": signer.tenancy_id, "region": signer.region}
+    elif auth_type == "resource_principal":
+        signer = oci.auth.signers.get_resource_principals_signer()
+        config = {"tenancy": signer.tenancy_id, "region": signer.region}
+    else:
+        config = oci.config.from_file(profile_name=profile)
+        oci.config.validate_config(config)
+
+    db_client, net_client, id_client, dns_client, tmc_client = build_region_clients(
+        config, signer, config.get("region", "")
+    )
+    return config, signer, db_client, net_client, id_client, dns_client, tmc_client
+
+# ---------------------------------------------------------------------------
+# Compartment Discovery
+# ---------------------------------------------------------------------------
+
+def discover_compartments(identity_client, root_compartment_id: str,
+                          console: Console) -> tuple[list[str], dict[str, str]]:
+    """Return (compartment_id_list, {id: name}) under the given root."""
+    with console.status("[bold cyan]Discovering compartments…", spinner="dots"):
+        name_map: dict[str, str] = {}
+        try:
+            resp = list_call_get_all_results(
+                identity_client.list_compartments,
+                compartment_id=root_compartment_id,
+                compartment_id_in_subtree=True,
+                access_level="ACCESSIBLE",
+                lifecycle_state="ACTIVE",
+            )
+            compartments = [root_compartment_id] + [c.id for c in resp.data]
+            name_map = {c.id: c.name for c in resp.data}
+        except oci.exceptions.ServiceError as e:
+            if e.status in (401, 403):
+                log.warning("Permission denied listing compartments: %s", e.message)
+                compartments = [root_compartment_id]
+            else:
+                raise
+        # Resolve root compartment name
+        try:
+            name_map[root_compartment_id] = identity_client.get_compartment(
+                root_compartment_id).data.name
+        except oci.exceptions.ServiceError:
+            name_map[root_compartment_id] = root_compartment_id
+    console.print(f"  Found [bold]{len(compartments)}[/bold] accessible compartments")
+    return compartments, name_map
+
+
+def discover_infrastructures(db_client, compartment_ids: list[str], console: Console) -> list[tuple[str, str]]:
+    """Return [(infra_ocid, compartment_id), …] across all compartments."""
+    results: list[tuple[str, str]] = []
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Scanning compartments for Exadata infras…", total=len(compartment_ids))
+
+        def _scan(cid: str):
+            try:
+                resp = list_call_get_all_results(
+                    db_client.list_cloud_exadata_infrastructures,
+                    compartment_id=cid,
+                )
+                return [(infra.id, cid) for infra in resp.data]
+            except oci.exceptions.ServiceError as e:
+                if e.status in (401, 403, 404):
+                    log.debug("Skipping compartment %s: %s", cid, e.message)
+                    return []
+                raise
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            futures = {pool.submit(_scan, cid): cid for cid in compartment_ids}
+            for future in as_completed(futures):
+                found = future.result()
+                results.extend(found)
+                progress.advance(task)
+
+    console.print(f"  Found [bold]{len(results)}[/bold] Exadata infrastructure(s)")
+    return results
+
+# ---------------------------------------------------------------------------
+# Data Collector
+# ---------------------------------------------------------------------------
+
+class ExadataCollector:
+    def __init__(self, db_client, net_client, identity_client,
+                 dns_client=None, tmc_client=None, skip_db_info: bool = False):
+        self.db = db_client
+        self.net = net_client
+        self.identity = identity_client
+        self.dns = dns_client
+        self.tmc = tmc_client
+        self.skip_db_info = skip_db_info
+        self._subnet_cache: dict[str, SubnetInfo] = {}
+        self._zone_name_cache: dict[str, str] = {}
+        self._sub_name_cache: dict[str, str] = {}
+        self._nsg_name_cache: dict[str, str] = {}
+
+    # -- Resolution helpers ---------------------------------------------------
+
+    def _resolve_zone_name(self, zone_ocid: str) -> str:
+        """Resolve a DNS zone OCID to its zone name, e.g. 'client.example.oraclevcn.com'."""
+        if not zone_ocid or zone_ocid == "N/A":
+            return zone_ocid
+        if zone_ocid in self._zone_name_cache:
+            return self._zone_name_cache[zone_ocid]
+        name = zone_ocid
+        if self.dns:
+            try:
+                name = self.dns.get_zone(zone_ocid).data.name
+            except oci.exceptions.ServiceError as e:
+                log.debug("Failed to resolve zone OCID %s: %s", zone_ocid, e.message)
+        self._zone_name_cache[zone_ocid] = name
+        return name
+
+    def _resolve_subscription_name(self, sub_ocid: str) -> str:
+        """Resolve an OCI subscription OCID to a human-readable name.
+
+        Returns '<service_name> (<classic_id>)' when available,
+        e.g. 'ORACLEDBATAWS (34027828)'.
+        """
+        if not sub_ocid or sub_ocid == "N/A":
+            return sub_ocid
+        if sub_ocid in self._sub_name_cache:
+            return self._sub_name_cache[sub_ocid]
+        name = sub_ocid
+        if self.tmc:
+            try:
+                s = self.tmc.get_subscription(sub_ocid).data
+                service = _s(s.service_name)
+                classic = _s(s.classic_subscription_id)
+                if service != "N/A" and classic != "N/A":
+                    name = f"{service} ({classic})"
+                elif service != "N/A":
+                    name = service
+                elif classic != "N/A":
+                    name = classic
+            except oci.exceptions.ServiceError as e:
+                log.debug("Failed to resolve subscription OCID %s: %s", sub_ocid, e.message)
+        self._sub_name_cache[sub_ocid] = name
+        return name
+
+    # -- Infrastructure -------------------------------------------------------
+
+    def _resolve_maintenance_run(self, run_id: str | None) -> MaintenanceInfo | None:
+        if not run_id:
+            return None
+        try:
+            resp = self.db.get_maintenance_run(run_id)
+            m = resp.data
+            return MaintenanceInfo(
+                display_name=_s(m.display_name),
+                time_scheduled=_format_date(m.time_scheduled),
+                maintenance_type=_s(m.maintenance_type),
+                maintenance_subtype=_s(m.maintenance_subtype),
+                patching_mode=_s(m.patching_mode),
+                lifecycle_state=_s(m.lifecycle_state),
+                target_db_server_version=_s(m.target_db_server_version),
+                target_storage_server_version=_s(m.target_storage_server_version),
+            )
+        except oci.exceptions.ServiceError as e:
+            log.debug("Failed to resolve maintenance run %s: %s", run_id, e.message)
+            return None
+
+    def collect_infrastructure(self, infra_id: str, compartment_id: str, region: str = "N/A") -> ExadataInfrastructure:
+        resp = self.db.get_cloud_exadata_infrastructure(infra_id)
+        d = resp.data
+
+        # Resolve compartment name
+        comp_name = ""
+        try:
+            comp_resp = self.identity.get_compartment(compartment_id)
+            comp_name = comp_resp.data.name
+        except oci.exceptions.ServiceError:
+            comp_name = compartment_id
+
+        contacts = "N/A"
+        if d.customer_contacts:
+            contacts = ", ".join(c.email for c in d.customer_contacts if c.email)
+            if not contacts:
+                contacts = "N/A"
+
+        infra = ExadataInfrastructure(
+            name=_s(d.display_name),
+            region=region,
+            infra_id=d.id,
+            compartment_id=compartment_id,
+            compartment_name=comp_name,
+            shape=_s(d.shape),
+            compute_count=_s(d.compute_count),
+            max_cpu_count=_s(d.max_cpu_count),
+            storage_count=_s(d.storage_count),
+            storage_size_tb=_s(d.max_data_storage_in_tbs),
+            storage_server_version=_s(d.storage_server_version),
+            customer_contacts=contacts,
+            time_created=_format_date(d.time_created),
+            cpu_count=_s(d.cpu_count),
+            compute_model=_s(d.compute_model),
+            memory_size_in_gbs=_s(d.memory_size_in_gbs),
+            max_memory_in_gbs=_s(d.max_memory_in_gbs),
+            db_node_storage_size_in_gbs=_s(d.db_node_storage_size_in_gbs),
+            max_db_node_storage_in_gbs=_s(d.max_db_node_storage_in_gbs),
+            db_server_version=_s(d.db_server_version),
+            monthly_db_server_version=_s(d.monthly_db_server_version),
+            monthly_storage_server_version=_s(d.monthly_storage_server_version),
+            availability_domain=_s(d.availability_domain),
+            subscription_id=self._resolve_subscription_name(_s(d.subscription_id)),
+            next_maintenance=self._resolve_maintenance_run(d.next_maintenance_run_id),
+            last_maintenance=self._resolve_maintenance_run(d.last_maintenance_run_id),
+        )
+
+        # Fetch VM clusters
+        vm_clusters_resp = list_call_get_all_results(
+            self.db.list_cloud_vm_clusters,
+            compartment_id=compartment_id,
+            cloud_exadata_infrastructure_id=infra_id,
+        )
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            futures = [
+                pool.submit(self._collect_vm_cluster, vm, infra_id, compartment_id)
+                for vm in vm_clusters_resp.data
+            ]
+            for f in as_completed(futures):
+                try:
+                    infra.vm_clusters.append(f.result())
+                except Exception as exc:
+                    log.warning("Error collecting VM cluster: %s", exc)
+
+        return infra
+
+    # -- VM Cluster -----------------------------------------------------------
+
+    def _collect_vm_cluster(self, vm, infra_id: str, compartment_id: str) -> VMCluster:
+        scan_ips = self._resolve_scan_ips(vm.scan_ip_ids)
+        nsg_ids = self._resolve_nsg_names(vm.nsg_ids)
+
+        connectors = getattr(vm, "multi_cloud_identity_connector_configs", None) or []
+        if connectors:
+            cloud_providers = ", ".join(
+                c.cloud_provider for c in connectors if c.cloud_provider
+            ) or "OCI (native)"
+        else:
+            cloud_providers = "OCI (native)"
+
+        cluster = VMCluster(
+            name=_s(vm.display_name),
+            vm_cluster_id=vm.id,
+            compartment_id=compartment_id,
+            system_version=_s(vm.system_version),
+            lifecycle_state=_s(vm.lifecycle_state),
+            cpu_core_count=_s(vm.cpu_core_count),
+            memory_gb=_s(vm.memory_size_in_gbs),
+            license_model=_s(vm.license_model),
+            data_storage_pct=_s(vm.data_storage_percentage),
+            scan_dns_name=_s(vm.scan_dns_name),
+            scan_ips=scan_ips,
+            scan_port=_s(vm.scan_listener_port_tcp),
+            scan_tls_port=_s(vm.scan_listener_port_tcp_ssl),
+            nsg_ids=nsg_ids,
+            cluster_hostname=_s(vm.hostname),
+            cluster_storage_size_tb=_s(vm.data_storage_size_in_tbs),
+            gi_version=_s(vm.gi_version),
+            time_created=_format_date(vm.time_created),
+            ocpu_count=_s(vm.ocpu_count),
+            node_count=_s(vm.node_count),
+            db_node_storage_size_in_gbs=_s(vm.db_node_storage_size_in_gbs),
+            compute_model=_s(vm.compute_model),
+            availability_domain=_s(vm.availability_domain),
+            zone_id=self._resolve_zone_name(_s(vm.zone_id)),
+            subscription_id=self._resolve_subscription_name(_s(vm.subscription_id)),
+            cloud_providers=cloud_providers,
+            tde_key_store_type=_s(vm.tde_key_store_type),
+            client_subnet=self._get_subnet(vm.subnet_id),
+            backup_subnet=self._get_subnet(vm.backup_subnet_id),
+        )
+
+        # DB nodes
+        cluster.db_nodes = self._collect_db_nodes(vm.id, infra_id, vm.db_servers, compartment_id)
+
+        # DB homes / databases / PDBs
+        if not self.skip_db_info:
+            cluster.db_homes = self._collect_db_homes(vm.id, compartment_id)
+
+        # Available updates (OS / GI)
+        cluster.available_updates = self._collect_vm_cluster_updates(vm.id)
+
+        return cluster
+
+    # -- DB Nodes -------------------------------------------------------------
+
+    def _collect_db_nodes(self, vm_cluster_id: str, infra_id: str,
+                          db_server_ids: list | None, compartment_id: str) -> list[DBNode]:
+        """Collect DB node details for a VM cluster.
+
+        First try the simpler list_db_nodes API. If it doesn't return useful
+        data, fall back to the db-server → db-node → VNIC path used in the
+        original bash script.
+        """
+        nodes: list[DBNode] = []
+
+        # Try list_db_nodes first (simpler path)
+        try:
+            resp = list_call_get_all_results(
+                self.db.list_db_nodes,
+                compartment_id=compartment_id,
+                vm_cluster_id=vm_cluster_id,
+            )
+            if resp.data:
+                def _resolve_node(n):
+                    client_ip = "N/A"
+                    backup_ip = "N/A"
+                    try:
+                        if n.vnic_id:
+                            vnic = self.net.get_vnic(n.vnic_id).data
+                            client_ip = _s(vnic.private_ip)
+                    except oci.exceptions.ServiceError:
+                        pass
+                    try:
+                        if n.vnic2_id:
+                            vnic2 = self.net.get_vnic(n.vnic2_id).data
+                            backup_ip = _s(vnic2.private_ip)
+                    except oci.exceptions.ServiceError:
+                        pass
+                    return DBNode(
+                        hostname=_s(n.hostname),
+                        client_ip=client_ip,
+                        backup_ip=backup_ip,
+                        lifecycle_state=_s(n.lifecycle_state),
+                        memory_size_in_gbs=_s(n.memory_size_in_gbs),
+                        db_node_storage_size_in_gbs=_s(n.db_node_storage_size_in_gbs),
+                        cpu_core_count=_s(n.cpu_core_count),
+                        fault_domain=_s(n.fault_domain),
+                    )
+
+                with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+                    nodes = list(pool.map(_resolve_node, resp.data))
+                return nodes
+        except oci.exceptions.ServiceError as e:
+            log.debug("list_db_nodes failed (%s), falling back to db-server path", e.message)
+
+        # Fallback: db-server → db-node → VNIC
+        if not db_server_ids:
+            return nodes
+
+        # Step 1: fetch all servers in parallel to collect their node_id lists
+        def _fetch_server_node_ids(server_id):
+            try:
+                srv = self.db.get_db_server(
+                    server_id, exadata_infrastructure_id=infra_id
+                ).data
+                return srv.db_node_ids or []
+            except oci.exceptions.ServiceError as e:
+                log.debug("Failed to get db server %s: %s", server_id, e.message)
+                return []
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            node_id_lists = list(pool.map(_fetch_server_node_ids, db_server_ids))
+        all_node_ids = [nid for sublist in node_id_lists for nid in sublist]
+
+        # Step 2: fetch each node + VNICs in parallel
+        def _resolve_fallback_node(node_id):
+            try:
+                nd = self.db.get_db_node(node_id).data
+                if _s(nd.db_system_id) != vm_cluster_id:
+                    return None
+                client_ip = "N/A"
+                backup_ip = "N/A"
+                if nd.vnic_id:
+                    try:
+                        client_ip = _s(self.net.get_vnic(nd.vnic_id).data.private_ip)
+                    except oci.exceptions.ServiceError:
+                        pass
+                if nd.vnic2_id:
+                    try:
+                        backup_ip = _s(self.net.get_vnic(nd.vnic2_id).data.private_ip)
+                    except oci.exceptions.ServiceError:
+                        pass
+                return DBNode(
+                    hostname=_s(nd.hostname),
+                    client_ip=client_ip,
+                    backup_ip=backup_ip,
+                    lifecycle_state=_s(nd.lifecycle_state),
+                    memory_size_in_gbs=_s(nd.memory_size_in_gbs),
+                    db_node_storage_size_in_gbs=_s(nd.db_node_storage_size_in_gbs),
+                    cpu_core_count=_s(nd.cpu_core_count),
+                    fault_domain=_s(nd.fault_domain),
+                )
+            except oci.exceptions.ServiceError as e:
+                log.debug("Failed to get db node %s: %s", node_id, e.message)
+                return None
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            results = list(pool.map(_resolve_fallback_node, all_node_ids))
+        nodes.extend(n for n in results if n is not None)
+        return nodes
+
+    # -- VM Cluster Updates ---------------------------------------------------
+
+    def _collect_vm_cluster_updates(self, vm_cluster_id: str) -> list[VMClusterUpdate]:
+        """Fetch available OS/GI updates for a Cloud VM Cluster."""
+        updates: list[VMClusterUpdate] = []
+        try:
+            resp = list_call_get_all_results(
+                self.db.list_cloud_vm_cluster_updates,
+                cloud_vm_cluster_id=vm_cluster_id,
+            )
+            for u in resp.data:
+                updates.append(VMClusterUpdate(
+                    description=_s(u.description),
+                    version=_s(u.version),
+                    update_type=_s(u.update_type),
+                    time_released=_format_date(u.time_released),
+                    lifecycle_state=_s(u.lifecycle_state),
+                ))
+        except oci.exceptions.ServiceError as e:
+            log.debug("Failed to list VM cluster updates for %s: %s", vm_cluster_id, e.message)
+        return updates
+
+    # -- Subnets --------------------------------------------------------------
+
+    def _get_subnet(self, subnet_id: str | None) -> SubnetInfo:
+        if not subnet_id:
+            return SubnetInfo()
+        if subnet_id in self._subnet_cache:
+            return self._subnet_cache[subnet_id]
+        try:
+            s = self.net.get_subnet(subnet_id).data
+            info = SubnetInfo(name=_s(s.display_name), cidr_block=_s(s.cidr_block))
+        except oci.exceptions.ServiceError:
+            info = SubnetInfo()
+        self._subnet_cache[subnet_id] = info
+        return info
+
+    # -- SCAN IPs -------------------------------------------------------------
+
+    def _resolve_scan_ips(self, scan_ip_ids: list | None) -> str:
+        if not scan_ip_ids:
+            return "N/A"
+        ips = []
+        for ip_id in scan_ip_ids:
+            try:
+                resp = self.net.get_private_ip(ip_id)
+                ips.append(_s(resp.data.ip_address))
+            except oci.exceptions.ServiceError:
+                pass
+        return ", ".join(ips) if ips else "N/A"
+
+    # -- NSGs -----------------------------------------------------------------
+
+    def _resolve_nsg_names(self, nsg_ids: list | None) -> str:
+        if not nsg_ids:
+            return "N/A"
+        names = []
+        for nsg_id in nsg_ids:
+            if nsg_id in self._nsg_name_cache:
+                names.append(self._nsg_name_cache[nsg_id])
+                continue
+            try:
+                name = _s(self.net.get_network_security_group(nsg_id).data.display_name)
+            except oci.exceptions.ServiceError:
+                name = nsg_id
+            self._nsg_name_cache[nsg_id] = name
+            names.append(name)
+        return ", ".join(names) if names else "N/A"
+
+    # -- DB Homes / Databases / PDBs -----------------------------------------
+
+    def _collect_db_homes(self, vm_cluster_id: str, compartment_id: str) -> list[DBHome]:
+        homes: list[DBHome] = []
+        try:
+            resp = list_call_get_all_results(
+                self.db.list_db_homes,
+                compartment_id=compartment_id,
+                vm_cluster_id=vm_cluster_id,
+            )
+        except oci.exceptions.ServiceError as e:
+            log.warning("Failed to list DB homes: %s", e.message)
+            return homes
+
+        for h in resp.data:
+            home = DBHome(name=_s(h.display_name), db_version=_s(h.db_version))
+            home.databases = self._collect_databases(vm_cluster_id, compartment_id, h.id)
+            homes.append(home)
+        return homes
+
+    def _collect_databases(self, vm_cluster_id: str, compartment_id: str,
+                           db_home_id: str) -> list[Database]:
+        dbs: list[Database] = []
+        try:
+            resp = list_call_get_all_results(
+                self.db.list_databases,
+                compartment_id=compartment_id,
+                db_home_id=db_home_id,
+            )
+        except oci.exceptions.ServiceError as e:
+            log.warning("Failed to list databases: %s", e.message)
+            return dbs
+
+        for d in resp.data:
+            conn = {}
+            if d.connection_strings and d.connection_strings.all_connection_strings:
+                conn = dict(d.connection_strings.all_connection_strings)
+
+            backup_enabled = "N/A"
+            full_backup_day = "N/A"
+            backup_window = "N/A"
+            full_backup_window = "N/A"
+            recovery_window_days = "N/A"
+            backup_destination = "N/A"
+            if d.db_backup_config:
+                cfg = d.db_backup_config
+                backup_enabled = _s(cfg.auto_backup_enabled)
+                full_backup_day = _s(cfg.auto_full_backup_day)
+                raw_win = _s(cfg.auto_backup_window)
+                backup_window = BACKUP_SLOT_MAP.get(raw_win, raw_win)
+                raw_full_win = _s(cfg.auto_full_backup_window)
+                full_backup_window = BACKUP_SLOT_MAP.get(raw_full_win, raw_full_win)
+                recovery_window_days = _s(cfg.recovery_window_in_days)
+                if cfg.backup_destination_details:
+                    types = [_s(dest.type) for dest in cfg.backup_destination_details]
+                    backup_destination = ", ".join(t for t in types if t and t != "N/A") or "N/A"
+
+            # Character set: combine char and nchar
+            char_set = _s(d.character_set)
+            nchar_set = _s(d.ncharacter_set)
+            character_set = f"{char_set} / {nchar_set}" if char_set != "N/A" else "N/A"
+
+            # Data Guard
+            dg_role = "None"
+            dg_protection_mode = "N/A"
+            dg_transport_type = "N/A"
+            dg_apply_lag = "N/A"
+            if d.data_guard_group:
+                dg_protection_mode = _s(d.data_guard_group.protection_mode)
+                for member in (d.data_guard_group.members or []):
+                    if member.database_id == d.id:
+                        dg_role = _s(member.role)
+                        dg_transport_type = _s(member.transport_type)
+                        dg_apply_lag = _s(member.apply_lag)
+                        break
+
+            # Encryption key management
+            wallet_name = _s(d.key_store_wallet_name)
+            if wallet_name != "N/A":
+                encryption = f"External: {wallet_name}"
+            elif d.kms_key_id:
+                encryption = "OCI KMS"
+            elif d.encryption_key_location_details:
+                encryption = _s(d.encryption_key_location_details.provider_type)
+            else:
+                encryption = "Oracle-managed"
+
+            # Storage size — populated for ExaDB-XS; None for classic ExaCS
+            data_storage_gb = reco_storage_gb = redo_storage_gb = "N/A"
+            ssd = getattr(d, "storage_size_details", None)
+            if ssd:
+                if ssd.data_storage_size_in_gbs is not None:
+                    data_storage_gb = _s(ssd.data_storage_size_in_gbs)
+                if ssd.reco_storage_size_in_gbs is not None:
+                    reco_storage_gb = _s(ssd.reco_storage_size_in_gbs)
+                if ssd.redo_log_storage_size_in_gbs is not None:
+                    redo_storage_gb = _s(ssd.redo_log_storage_size_in_gbs)
+
+            db = Database(
+                name=_s(d.db_name),
+                db_id=d.id,
+                db_unique_name=_s(d.db_unique_name),
+                lifecycle_state=_s(d.lifecycle_state),
+                character_set=character_set,
+                dg_role=dg_role,
+                dg_protection_mode=dg_protection_mode,
+                dg_transport_type=dg_transport_type,
+                dg_apply_lag=dg_apply_lag,
+                encryption=encryption,
+                backup_enabled=backup_enabled,
+                full_backup_day=full_backup_day,
+                backup_window=backup_window,
+                full_backup_window=full_backup_window,
+                recovery_window_days=recovery_window_days,
+                backup_destination=backup_destination,
+                data_storage_gb=data_storage_gb,
+                reco_storage_gb=reco_storage_gb,
+                redo_storage_gb=redo_storage_gb,
+                connection_strings=conn,
+            )
+            db.pdbs = self._collect_pdbs(d.id)
+            dbs.append(db)
+        return dbs
+
+    def _collect_pdbs(self, database_id: str) -> list[PDB]:
+        pdbs: list[PDB] = []
+        try:
+            resp = list_call_get_all_results(
+                self.db.list_pluggable_databases,
+                database_id=database_id,
+            )
+        except oci.exceptions.ServiceError as e:
+            log.debug("Failed to list PDBs for %s: %s", database_id, e.message)
+            return pdbs
+
+        for p in resp.data:
+            conn = {}
+            if p.connection_strings and p.connection_strings.all_connection_strings:
+                conn = dict(p.connection_strings.all_connection_strings)
+
+            # Per-node open modes (RAC)
+            node_open_modes = "N/A"
+            node_details = getattr(p, "pdb_node_level_details", None) or []
+            if node_details:
+                node_open_modes = ", ".join(
+                    f"{nd.node_name}: {nd.open_mode}" for nd in node_details
+                )
+
+            # PDB-level encryption key
+            pdb_encryption = "OCI KMS" if getattr(p, "kms_key_id", None) else "N/A"
+
+            pdbs.append(PDB(
+                name=_s(p.pdb_name),
+                lifecycle_state=_s(p.lifecycle_state),
+                open_mode=_s(p.open_mode),
+                is_restricted=_s(p.is_restricted),
+                node_open_modes=node_open_modes,
+                encryption=pdb_encryption,
+                connection_strings=conn,
+            ))
+        return pdbs
+
+# ---------------------------------------------------------------------------
+# Module-level DB Collection Helpers
+# (reused by Exascale, Base DB collectors and available for future collectors)
+# ---------------------------------------------------------------------------
+
+def _collect_pdbs_for(db_client, database_id: str) -> list:
+    """Collect pluggable databases for a given CDB database ID."""
+    pdbs: list[PDB] = []
+    try:
+        resp = list_call_get_all_results(
+            db_client.list_pluggable_databases,
+            database_id=database_id,
+        )
+    except oci.exceptions.ServiceError as e:
+        log.debug("Failed to list PDBs for %s: %s", database_id, e.message)
+        return pdbs
+    for p in resp.data:
+        conn = {}
+        if p.connection_strings and p.connection_strings.all_connection_strings:
+            conn = dict(p.connection_strings.all_connection_strings)
+        node_open_modes = "N/A"
+        node_details = getattr(p, "pdb_node_level_details", None) or []
+        if node_details:
+            node_open_modes = ", ".join(
+                f"{nd.node_name}: {nd.open_mode}" for nd in node_details
+            )
+        pdb_encryption = "OCI KMS" if getattr(p, "kms_key_id", None) else "N/A"
+        pdbs.append(PDB(
+            name=_s(p.pdb_name),
+            lifecycle_state=_s(p.lifecycle_state),
+            open_mode=_s(p.open_mode),
+            is_restricted=_s(p.is_restricted),
+            node_open_modes=node_open_modes,
+            encryption=pdb_encryption,
+            connection_strings=conn,
+        ))
+    return pdbs
+
+
+def _collect_databases_for(db_client, compartment_id: str, db_home_id: str) -> list:
+    """Collect databases for a given DB home ID."""
+    dbs: list[Database] = []
+    try:
+        resp = list_call_get_all_results(
+            db_client.list_databases,
+            compartment_id=compartment_id,
+            db_home_id=db_home_id,
+        )
+    except oci.exceptions.ServiceError as e:
+        log.warning("Failed to list databases: %s", e.message)
+        return dbs
+
+    for d in resp.data:
+        conn = {}
+        if d.connection_strings and d.connection_strings.all_connection_strings:
+            conn = dict(d.connection_strings.all_connection_strings)
+
+        backup_enabled = full_backup_day = backup_window = "N/A"
+        full_backup_window = recovery_window_days = backup_destination = "N/A"
+        if d.db_backup_config:
+            cfg = d.db_backup_config
+            backup_enabled = _s(cfg.auto_backup_enabled)
+            full_backup_day = _s(cfg.auto_full_backup_day)
+            raw_win = _s(cfg.auto_backup_window)
+            backup_window = BACKUP_SLOT_MAP.get(raw_win, raw_win)
+            raw_full_win = _s(cfg.auto_full_backup_window)
+            full_backup_window = BACKUP_SLOT_MAP.get(raw_full_win, raw_full_win)
+            recovery_window_days = _s(cfg.recovery_window_in_days)
+            if cfg.backup_destination_details:
+                types = [_s(dest.type) for dest in cfg.backup_destination_details]
+                backup_destination = ", ".join(t for t in types if t and t != "N/A") or "N/A"
+
+        char_set = _s(d.character_set)
+        nchar_set = _s(d.ncharacter_set)
+        character_set = f"{char_set} / {nchar_set}" if char_set != "N/A" else "N/A"
+
+        dg_role = "None"
+        dg_protection_mode = dg_transport_type = dg_apply_lag = "N/A"
+        if d.data_guard_group:
+            dg_protection_mode = _s(d.data_guard_group.protection_mode)
+            for member in (d.data_guard_group.members or []):
+                if member.database_id == d.id:
+                    dg_role = _s(member.role)
+                    dg_transport_type = _s(member.transport_type)
+                    dg_apply_lag = _s(member.apply_lag)
+                    break
+
+        wallet_name = _s(d.key_store_wallet_name)
+        if wallet_name != "N/A":
+            encryption = f"External: {wallet_name}"
+        elif d.kms_key_id:
+            encryption = "OCI KMS"
+        elif d.encryption_key_location_details:
+            encryption = _s(d.encryption_key_location_details.provider_type)
+        else:
+            encryption = "Oracle-managed"
+
+        data_storage_gb = reco_storage_gb = redo_storage_gb = "N/A"
+        ssd = getattr(d, "storage_size_details", None)
+        if ssd:
+            if ssd.data_storage_size_in_gbs is not None:
+                data_storage_gb = _s(ssd.data_storage_size_in_gbs)
+            if ssd.reco_storage_size_in_gbs is not None:
+                reco_storage_gb = _s(ssd.reco_storage_size_in_gbs)
+            if ssd.redo_log_storage_size_in_gbs is not None:
+                redo_storage_gb = _s(ssd.redo_log_storage_size_in_gbs)
+
+        db = Database(
+            name=_s(d.db_name),
+            db_id=d.id,
+            db_unique_name=_s(d.db_unique_name),
+            lifecycle_state=_s(d.lifecycle_state),
+            character_set=character_set,
+            dg_role=dg_role,
+            dg_protection_mode=dg_protection_mode,
+            dg_transport_type=dg_transport_type,
+            dg_apply_lag=dg_apply_lag,
+            encryption=encryption,
+            backup_enabled=backup_enabled,
+            full_backup_day=full_backup_day,
+            backup_window=backup_window,
+            full_backup_window=full_backup_window,
+            recovery_window_days=recovery_window_days,
+            backup_destination=backup_destination,
+            data_storage_gb=data_storage_gb,
+            reco_storage_gb=reco_storage_gb,
+            redo_storage_gb=redo_storage_gb,
+            connection_strings=conn,
+        )
+        db.pdbs = _collect_pdbs_for(db_client, d.id)
+        dbs.append(db)
+    return dbs
+
+
+def _collect_db_homes_for(db_client, compartment_id: str,
+                           vm_cluster_id: str = None,
+                           db_system_id: str = None) -> list:
+    """Collect DB homes for a VM cluster or DB system."""
+    homes: list[DBHome] = []
+    kwargs: dict = {"compartment_id": compartment_id}
+    if vm_cluster_id:
+        kwargs["vm_cluster_id"] = vm_cluster_id
+    if db_system_id:
+        kwargs["db_system_id"] = db_system_id
+    try:
+        resp = list_call_get_all_results(db_client.list_db_homes, **kwargs)
+    except oci.exceptions.ServiceError as e:
+        log.warning("Failed to list DB homes: %s", e.message)
+        return homes
+    for h in resp.data:
+        home = DBHome(name=_s(h.display_name), db_version=_s(h.db_version))
+        home.databases = _collect_databases_for(db_client, compartment_id, h.id)
+        homes.append(home)
+    return homes
+
+
+# ---------------------------------------------------------------------------
+# Capacity Summary Helper
+# ---------------------------------------------------------------------------
+
+def _capacity_summary(infra: ExadataInfrastructure) -> dict:
+    """Calculate available capacity from infrastructure max vs allocated."""
+    def _safe_sub(max_val, used_val):
+        try:
+            return float(max_val) - float(used_val)
+        except (ValueError, TypeError):
+            return None
+
+    cpu_label = infra.compute_model if infra.compute_model != "N/A" else "OCPU"
+    avail_cpu = _safe_sub(infra.max_cpu_count, infra.cpu_count)
+    avail_mem = _safe_sub(infra.max_memory_in_gbs, infra.memory_size_in_gbs)
+    avail_local = _safe_sub(infra.max_db_node_storage_in_gbs, infra.db_node_storage_size_in_gbs)
+
+    # ASM storage: max_data_storage_in_tbs minus sum of VM cluster allocations
+    total_asm_tb = None
+    used_asm_tb = None
+    avail_asm_tb = None
+    try:
+        total_asm_tb = float(infra.storage_size_tb)
+        used_asm_tb = sum(
+            float(vm.cluster_storage_size_tb)
+            for vm in infra.vm_clusters
+            if vm.cluster_storage_size_tb != "N/A"
+        )
+        avail_asm_tb = total_asm_tb - used_asm_tb
+    except (ValueError, TypeError):
+        pass
+
+    return {
+        "cpu_label": cpu_label,
+        "total_cpu": infra.max_cpu_count,
+        "used_cpu": infra.cpu_count,
+        "avail_cpu": avail_cpu,
+        "total_mem_gb": infra.max_memory_in_gbs,
+        "used_mem_gb": infra.memory_size_in_gbs,
+        "avail_mem_gb": avail_mem,
+        "total_local_gb": infra.max_db_node_storage_in_gbs,
+        "used_local_gb": infra.db_node_storage_size_in_gbs,
+        "avail_local_gb": avail_local,
+        "total_asm_tb": total_asm_tb,
+        "used_asm_tb": used_asm_tb,
+        "avail_asm_tb": avail_asm_tb,
+    }
+
+
+def _fmt_num(val) -> str:
+    """Format a numeric value for display, or N/A if None."""
+    if val is None:
+        return "N/A"
+    try:
+        f = float(val)
+    except (ValueError, TypeError):
+        return str(val)
+    if f == int(f):
+        return str(int(f))
+    return f"{f:.1f}"
+
+
+# ---------------------------------------------------------------------------
+# New Type Collectors — Exascale, ADB, Base Database
+# ---------------------------------------------------------------------------
+
+def collect_exascale(db_client, network_client, compartment_ids: list,
+                     comp_name_map: dict, err_console, region: str = "N/A") -> list:
+    """Collect Exascale storage vaults with their VM clusters, DB homes, and databases."""
+    vaults: list[ExascaleStorageVault] = []
+    subnet_cache: dict = {}
+
+    def _get_subnet(subnet_id):
+        if not subnet_id:
+            return SubnetInfo()
+        if subnet_id in subnet_cache:
+            return subnet_cache[subnet_id]
+        try:
+            s = network_client.get_subnet(subnet_id).data
+            info = SubnetInfo(name=_s(s.display_name), cidr_block=_s(s.cidr_block))
+        except oci.exceptions.ServiceError:
+            info = SubnetInfo()
+        subnet_cache[subnet_id] = info
+        return info
+
+    for comp_id in compartment_ids:
+        try:
+            resp = list_call_get_all_results(
+                db_client.list_exascale_db_storage_vaults,
+                compartment_id=comp_id,
+            )
+        except oci.exceptions.ServiceError as e:
+            if e.status in (401, 403, 404):
+                continue
+            log.warning("Failed to list Exascale vaults in %s: %s", comp_id, e.message)
+            continue
+
+        for v in resp.data:
+            vault = ExascaleStorageVault(
+                name=_s(v.display_name),
+                region=region,
+                vault_id=v.id,
+                compartment_id=comp_id,
+                compartment_name=comp_name_map.get(comp_id, comp_id),
+                availability_domain=_s(v.availability_domain),
+                lifecycle_state=_s(v.lifecycle_state),
+                total_storage_gb=_s(getattr(v, "total_storage_gb", None)),
+                free_storage_gb=_s(getattr(v, "free_storage_gb", None)),
+                vm_cluster_count=_s(getattr(v, "vm_cluster_count", None)),
+                time_created=_format_date(v.time_created),
+            )
+            try:
+                vc_resp = list_call_get_all_results(
+                    db_client.list_exadb_vm_clusters,
+                    compartment_id=comp_id,
+                    exascale_db_storage_vault_id=v.id,
+                )
+                for vc in vc_resp.data:
+                    cluster = ExascaleVmCluster(
+                        name=_s(vc.display_name),
+                        vm_cluster_id=vc.id,
+                        compartment_id=comp_id,
+                        compartment_name=comp_name_map.get(comp_id, comp_id),
+                        vault_id=v.id,
+                        lifecycle_state=_s(vc.lifecycle_state),
+                        cpu_core_count=_s(getattr(vc, "cpu_core_count", None)),
+                        memory_gb=_s(getattr(vc, "memory_size_in_gbs", None)),
+                        node_count=_s(getattr(vc, "node_count", None)),
+                        gi_version=_s(getattr(vc, "gi_version", None)),
+                        system_version=_s(getattr(vc, "system_version", None)),
+                        time_created=_format_date(vc.time_created),
+                    )
+                    cluster.db_homes = _collect_db_homes_for(
+                        db_client, comp_id, vm_cluster_id=vc.id
+                    )
+                    vault.vm_clusters.append(cluster)
+            except oci.exceptions.ServiceError as e:
+                log.warning("Failed to list Exascale VM clusters for vault %s: %s",
+                            v.id, e.message)
+            vaults.append(vault)
+
+    if vaults:
+        total_clusters = sum(len(v.vm_clusters) for v in vaults)
+        err_console.print(
+            f"  Found [bold]{len(vaults)}[/bold] Exascale vault(s) "
+            f"with [bold]{total_clusters}[/bold] VM cluster(s)"
+        )
+    return vaults
+
+
+def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
+                  network_client, is_dedicated: bool, container_id: str = "",
+                  region: str = "N/A") -> "AutonomousDB":
+    """Build an AutonomousDB dataclass from an OCI AutonomousDatabase response object."""
+    # Compute: ECPU uses compute_count; OCPU uses cpu_core_count / ocpu_count
+    compute_model = _s(getattr(d, "compute_model", None))
+    cpu_core_count = _s(getattr(d, "cpu_core_count", None))
+    compute_count_raw = getattr(d, "compute_count", None)
+    compute_count = _s(compute_count_raw) if compute_count_raw is not None else cpu_core_count
+
+    # Backup
+    backup_retention = _s(getattr(d, "backup_retention_period_in_days", None))
+    backup_cfg = getattr(d, "backup_config", None)
+    backup_dest = _s(getattr(backup_cfg, "manual_backup_type", None)) if backup_cfg else "AUTOMATIC"
+
+    # Network
+    subnet_id = getattr(d, "subnet_id", None) or ""
+    subnet_name = "N/A"
+    if subnet_id:
+        if subnet_id not in subnet_cache:
+            try:
+                s = network_client.get_subnet(subnet_id).data
+                subnet_cache[subnet_id] = _s(s.display_name)
+            except oci.exceptions.ServiceError:
+                subnet_cache[subnet_id] = subnet_id
+        subnet_name = subnet_cache[subnet_id]
+
+    private_ep = _s(getattr(d, "private_endpoint", None))
+    private_ep_ip = _s(getattr(d, "private_endpoint_ip", None))
+
+    # Maintenance
+    maint_begin = _format_date(getattr(d, "time_maintenance_begin", None))
+    maint_end = _format_date(getattr(d, "time_maintenance_end", None))
+    maint_type = _s(getattr(d, "autonomous_maintenance_schedule_type", None))
+
+    # Encryption
+    kms_key = getattr(d, "kms_key_id", None)
+    encryption_type = "CUSTOMER_MANAGED" if kms_key else "ORACLE_MANAGED"
+
+    # Connection strings
+    conn_strings: dict = {}
+    cs = getattr(d, "connection_strings", None)
+    if cs and getattr(cs, "all_connection_strings", None):
+        conn_strings = dict(cs.all_connection_strings)
+
+    return AutonomousDB(
+        name=_s(d.display_name),
+        region=region,
+        db_id=d.id,
+        db_name=_s(d.db_name),
+        compartment_id=comp_id,
+        compartment_name=comp_name,
+        db_workload=_s(d.db_workload),
+        lifecycle_state=_s(d.lifecycle_state),
+        db_version=_s(getattr(d, "db_version", None)),
+        cpu_core_count=cpu_core_count,
+        compute_count=compute_count,
+        compute_model=compute_model,
+        data_storage_size_in_tbs=_s(getattr(d, "data_storage_size_in_tbs", None)),
+        allocated_storage_tbs=_s(getattr(d, "allocated_storage_size_in_tbs", None)),
+        is_auto_scaling_enabled=bool(getattr(d, "is_auto_scaling_enabled", False)),
+        is_auto_scaling_for_storage_enabled=bool(
+            getattr(d, "is_auto_scaling_for_storage_enabled", False)),
+        is_dedicated=is_dedicated,
+        license_model=_s(getattr(d, "license_model", None)),
+        backup_retention_days=backup_retention,
+        backup_destination=backup_dest,
+        subnet_id=subnet_id,
+        subnet_name=subnet_name,
+        private_endpoint=private_ep,
+        private_endpoint_ip=private_ep_ip,
+        is_mtls_connection_required=bool(getattr(d, "is_mtls_connection_required", True)),
+        is_access_control_enabled=bool(getattr(d, "is_access_control_enabled", False)),
+        maintenance_schedule_type=maint_type,
+        time_maintenance_begin=maint_begin,
+        time_maintenance_end=maint_end,
+        data_safe_status=_s(getattr(d, "data_safe_status", None)),
+        encryption_type=encryption_type,
+        connection_strings=conn_strings,
+        time_created=_format_date(d.time_created),
+        container_id=container_id,
+    )
+
+
+def collect_adb(db_client, network_client, compartment_ids: list,
+                comp_name_map: dict, err_console, region: str = "N/A") -> tuple:
+    """Collect AVM clusters (dedicated ADB) and serverless Autonomous Databases."""
+    avm_clusters: list[CloudAutonomousVmCluster] = []
+    adb_serverless: list[AutonomousDB] = []
+    subnet_cache: dict = {}
+
+    for comp_id in compartment_ids:
+        comp_name = comp_name_map.get(comp_id, comp_id)
+        # Dedicated ADB: AVM Cluster → Container → ADB
+        try:
+            resp = list_call_get_all_results(
+                db_client.list_cloud_autonomous_vm_clusters,
+                compartment_id=comp_id,
+            )
+            for avm in resp.data:
+                cluster = CloudAutonomousVmCluster(
+                    name=_s(avm.display_name),
+                    region=region,
+                    avm_cluster_id=avm.id,
+                    compartment_id=comp_id,
+                    compartment_name=comp_name,
+                    exadata_infra_id=_s(getattr(avm, "cloud_exadata_infrastructure_id", None)),
+                    lifecycle_state=_s(avm.lifecycle_state),
+                    cpu_core_count=_s(getattr(avm, "cpu_core_count", None)),
+                    memory_size_in_gbs=_s(getattr(avm, "memory_size_in_gbs", None)),
+                    available_cpus=_s(getattr(avm, "available_cpus", None)),
+                    time_created=_format_date(avm.time_created),
+                )
+                try:
+                    cont_resp = list_call_get_all_results(
+                        db_client.list_autonomous_container_databases,
+                        compartment_id=comp_id,
+                        cloud_autonomous_vm_cluster_id=avm.id,
+                    )
+                    for c in cont_resp.data:
+                        container = AutonomousContainerDB(
+                            name=_s(c.display_name),
+                            container_id=c.id,
+                            compartment_id=comp_id,
+                            compartment_name=comp_name,
+                            lifecycle_state=_s(c.lifecycle_state),
+                            db_version=_s(getattr(c, "db_version", None)),
+                            compute_model=_s(getattr(c, "compute_model", None)),
+                            available_cpus=_s(getattr(c, "available_cpus", None)),
+                            total_cpus=_s(getattr(c, "total_cpus", None)),
+                            time_created=_format_date(c.time_created),
+                            avm_cluster_id=avm.id,
+                        )
+                        try:
+                            db_resp = list_call_get_all_results(
+                                db_client.list_autonomous_databases,
+                                compartment_id=comp_id,
+                                autonomous_container_database_id=c.id,
+                            )
+                            for d in db_resp.data:
+                                container.databases.append(_adb_from_oci(
+                                    d, comp_id, comp_name, subnet_cache, network_client,
+                                    is_dedicated=True, container_id=c.id,
+                                ))
+                        except oci.exceptions.ServiceError as e:
+                            log.warning("Failed to list ADBs for container %s: %s",
+                                        c.id, e.message)
+                        cluster.containers.append(container)
+                except oci.exceptions.ServiceError as e:
+                    log.warning("Failed to list ACDs for AVM cluster %s: %s",
+                                avm.id, e.message)
+                avm_clusters.append(cluster)
+        except oci.exceptions.ServiceError as e:
+            if e.status not in (401, 403, 404):
+                log.warning("Failed to list AVM clusters in %s: %s", comp_id, e.message)
+
+        # Serverless ADB (flat list — filter client-side; SDK has no is_dedicated kwarg)
+        try:
+            srv_resp = list_call_get_all_results(
+                db_client.list_autonomous_databases,
+                compartment_id=comp_id,
+            )
+            for d in srv_resp.data:
+                if getattr(d, "is_dedicated", False):
+                    continue  # dedicated ones already collected above
+                adb_serverless.append(_adb_from_oci(
+                    d, comp_id, comp_name, subnet_cache, network_client,
+                    is_dedicated=False, container_id="", region=region,
+                ))
+        except oci.exceptions.ServiceError as e:
+            if e.status not in (401, 403, 404):
+                log.warning("Failed to list serverless ADB in %s: %s", comp_id, e.message)
+
+    if avm_clusters or adb_serverless:
+        err_console.print(
+            f"  Found [bold]{len(avm_clusters)}[/bold] AVM cluster(s), "
+            f"[bold]{len(adb_serverless)}[/bold] serverless ADB(s)"
+        )
+    return avm_clusters, adb_serverless
+
+
+def collect_base_db(db_client, network_client, compartment_ids: list,
+                    comp_name_map: dict, err_console, region: str = "N/A") -> list:
+    """Collect Base Database Systems with DB homes and databases."""
+    systems: list[BaseDBSystem] = []
+    subnet_cache: dict = {}
+
+    def _get_subnet(subnet_id):
+        if not subnet_id:
+            return SubnetInfo()
+        if subnet_id in subnet_cache:
+            return subnet_cache[subnet_id]
+        try:
+            s = network_client.get_subnet(subnet_id).data
+            info = SubnetInfo(name=_s(s.display_name), cidr_block=_s(s.cidr_block))
+        except oci.exceptions.ServiceError:
+            info = SubnetInfo()
+        subnet_cache[subnet_id] = info
+        return info
+
+    for comp_id in compartment_ids:
+        try:
+            resp = list_call_get_all_results(
+                db_client.list_db_systems,
+                compartment_id=comp_id,
+            )
+        except oci.exceptions.ServiceError as e:
+            if e.status in (401, 403, 404):
+                continue
+            log.warning("Failed to list DB systems in %s: %s", comp_id, e.message)
+            continue
+
+        for s_data in resp.data:
+            # storage_volume_performance_mode is often omitted in list responses;
+            # fall back to get_db_system to obtain the full detail.
+            perf_mode = getattr(s_data, "storage_volume_performance_mode", None)
+            if perf_mode is None:
+                try:
+                    perf_mode = getattr(
+                        db_client.get_db_system(s_data.id).data,
+                        "storage_volume_performance_mode", None
+                    )
+                except oci.exceptions.ServiceError:
+                    pass
+
+            subnet = _get_subnet(getattr(s_data, "subnet_id", None))
+            system = BaseDBSystem(
+                name=_s(s_data.display_name),
+                region=region,
+                system_id=s_data.id,
+                compartment_id=comp_id,
+                compartment_name=comp_name_map.get(comp_id, comp_id),
+                shape=_s(s_data.shape),
+                lifecycle_state=_s(s_data.lifecycle_state),
+                availability_domain=_s(s_data.availability_domain),
+                cpu_core_count=_s(getattr(s_data, "cpu_core_count", None)),
+                memory_size_in_gbs=_s(getattr(s_data, "memory_size_in_gbs", None)),
+                node_count=_s(getattr(s_data, "node_count", None)),
+                hostname=_s(getattr(s_data, "hostname", None)),
+                domain=_s(getattr(s_data, "domain", None)),
+                scan_dns_name=_s(getattr(s_data, "scan_dns_name", None)),
+                database_edition=_s(getattr(s_data, "database_edition", None)),
+                license_model=_s(getattr(s_data, "license_model", None)),
+                data_storage_size_in_gbs=_s(getattr(s_data, "data_storage_size_in_gbs", None)),
+                reco_storage_size_in_gbs=_s(getattr(s_data, "reco_storage_size_in_gb", None)),
+                time_zone=_s(getattr(s_data, "time_zone", None)),
+                storage_volume_performance_mode=_s(perf_mode),
+                subnet_name=subnet.name,
+                **dict(zip(
+                    ("maintenance_preference", "maintenance_patching_mode", "maintenance_window_schedule"),
+                    _fmt_maintenance_window(getattr(s_data, "maintenance_window", None))
+                )),
+                time_created=_format_date(s_data.time_created),
+            )
+            system.db_homes = _collect_db_homes_for(
+                db_client, comp_id, db_system_id=s_data.id
+            )
+
+            # DB Nodes
+            ip_cache: dict = {}
+            def _resolve_ip(ip_id):
+                if not ip_id or ip_id == "N/A":
+                    return "N/A"
+                if ip_id in ip_cache:
+                    return ip_cache[ip_id]
+                try:
+                    addr = network_client.get_private_ip(ip_id).data.ip_address
+                    ip_cache[ip_id] = _s(addr)
+                except oci.exceptions.ServiceError:
+                    ip_cache[ip_id] = "N/A"
+                return ip_cache[ip_id]
+
+            try:
+                nodes_resp = list_call_get_all_results(
+                    db_client.list_db_nodes,
+                    compartment_id=comp_id,
+                    db_system_id=s_data.id,
+                )
+                for n in nodes_resp.data:
+                    system.db_nodes.append(DBNodeInfo(
+                        hostname=_s(getattr(n, "hostname", None)),
+                        lifecycle_state=_s(n.lifecycle_state),
+                        fault_domain=_s(getattr(n, "fault_domain", None)),
+                        cpu_core_count=_s(getattr(n, "cpu_core_count", None)),
+                        memory_size_in_gbs=_s(getattr(n, "memory_size_in_gbs", None)),
+                        ip_address=_resolve_ip(getattr(n, "host_ip_id", None)),
+                        backup_ip_address=_resolve_ip(getattr(n, "backup_ip_id", None)),
+                        software_storage_gb=_s(getattr(n, "software_storage_size_in_gb", None)),
+                    ))
+            except oci.exceptions.ServiceError as e:
+                if e.status not in (401, 403, 404):
+                    log.warning("Failed to list DB nodes for %s: %s", s_data.id, e.message)
+
+            # Available patches (OS/GI/DB)
+            try:
+                patch_resp = list_call_get_all_results(
+                    db_client.list_db_system_patches,
+                    s_data.id,
+                )
+                for p in patch_resp.data:
+                    avail = [a for a in (getattr(p, "available_actions", None) or []) if a]
+                    system.available_patches.append(BaseDBPatch(
+                        version=_s(getattr(p, "version", None)),
+                        description=_s(getattr(p, "description", None)),
+                        patch_type=_s(getattr(p, "patch_type", None)),
+                        last_action=_s(getattr(p, "last_action", None)),
+                        available_actions=", ".join(avail) if avail else "N/A",
+                        time_released=_format_date(getattr(p, "time_released", None)),
+                    ))
+            except oci.exceptions.ServiceError as e:
+                if e.status not in (401, 403, 404):
+                    log.warning("Failed to list patches for %s: %s", s_data.id, e.message)
+
+            # Patch history
+            try:
+                hist_resp = list_call_get_all_results(
+                    db_client.list_db_system_patch_history_entries,
+                    s_data.id,
+                )
+                for h in hist_resp.data:
+                    system.patch_history.append(BaseDBPatchHistory(
+                        patch_id=_s(getattr(h, "patch_id", None)),
+                        patch_type=_s(getattr(h, "patch_type", None)),
+                        description=_s(getattr(h, "lifecycle_details", None)),
+                        action=_s(getattr(h, "action", None)),
+                        lifecycle_state=_s(h.lifecycle_state),
+                        time_started=_format_date(getattr(h, "time_started", None)),
+                        time_ended=_format_date(getattr(h, "time_ended", None)),
+                    ))
+            except oci.exceptions.ServiceError as e:
+                if e.status not in (401, 403, 404):
+                    log.warning("Failed to list patch history for %s: %s", s_data.id, e.message)
+
+            # Available OS/GI upgrades
+            try:
+                upg_resp = list_call_get_all_results(
+                    db_client.list_db_system_upgrades,
+                    s_data.id,
+                )
+                for u in upg_resp.data:
+                    system.available_upgrades.append(BaseDBUpgrade(
+                        component=_s(getattr(u, "component", None)),
+                        os_version=_s(getattr(u, "os_version", None)),
+                        gi_version=_s(getattr(u, "gi_version", None)),
+                    ))
+            except oci.exceptions.ServiceError as e:
+                if e.status not in (401, 403, 404):
+                    log.warning("Failed to list upgrades for %s: %s", s_data.id, e.message)
+
+            # Upgrade history
+            try:
+                uphist_resp = list_call_get_all_results(
+                    db_client.list_db_system_upgrade_history_entries,
+                    s_data.id,
+                )
+                for uh in uphist_resp.data:
+                    system.upgrade_history.append(BaseDBUpgradeHistory(
+                        action=_s(getattr(uh, "action", None)),
+                        lifecycle_state=_s(uh.lifecycle_state),
+                        time_started=_format_date(getattr(uh, "time_started", None)),
+                        time_ended=_format_date(getattr(uh, "time_ended", None)),
+                    ))
+            except oci.exceptions.ServiceError as e:
+                if e.status not in (401, 403, 404):
+                    log.warning("Failed to list upgrade history for %s: %s", s_data.id, e.message)
+
+            systems.append(system)
+
+    if systems:
+        err_console.print(f"  Found [bold]{len(systems)}[/bold] Base DB system(s)")
+    return systems
+
+
+# ---------------------------------------------------------------------------
+# Text Renderer (Rich)
+# ---------------------------------------------------------------------------
+
+def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
+                output_file: str | None, console: Console):
+    """Render all collected database types using Rich tables, panels, and trees."""
+    target = console
+    if output_file:
+        target = Console(file=open(output_file, "w"), theme=THEME, force_terminal=False, width=120)
+
+    now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
+    target.print(Panel(
+        f"[bold]Oracle Database Cloud Report[/bold]  —  {now}",
+        style="bold blue", expand=True,
+    ))
+
+    # --- Exadata ---
+    if infras:
+        for infra in infras:
+            _render_infra_text(infra, target)
+    else:
+        target.print("[dim]No Exadata Cloud Infrastructure found.[/dim]")
+
+    # --- Exascale ---
+    if exascale_vaults:
+        for vault in exascale_vaults:
+            _render_exascale_vault_text(vault, target)
+    else:
+        target.print("[dim]No Exascale storage vaults found.[/dim]")
+
+    # --- Autonomous DB ---
+    if avm_clusters or adb_serverless:
+        _render_adb_text(avm_clusters, adb_serverless, target)
+    else:
+        target.print("[dim]No Autonomous Databases found.[/dim]")
+
+    # --- Base Database ---
+    if base_systems:
+        for system in base_systems:
+            _render_base_db_text(system, target)
+    else:
+        target.print("[dim]No Base Database systems found.[/dim]")
+
+    if output_file:
+        target.file.close()
+
+
+def _render_exascale_vault_text(vault: ExascaleStorageVault, console: Console):
+    tbl = Table(show_header=False, box=None, padding=(0, 2))
+    tbl.add_column("Label", style="info.label", no_wrap=True)
+    tbl.add_column("Value")
+    tbl.add_row("Compartment", vault.compartment_id)
+    tbl.add_row("Availability Domain", vault.availability_domain)
+    tbl.add_row("State", Text(vault.lifecycle_state, style=_state_style(vault.lifecycle_state)))
+    tbl.add_row("Total Storage (GB)", vault.total_storage_gb)
+    tbl.add_row("Free Storage (GB)", vault.free_storage_gb)
+    tbl.add_row("VM Clusters", vault.vm_cluster_count)
+    tbl.add_row("Created", f"[dim]{vault.time_created}[/dim]")
+    console.print(Panel(tbl, title=f"[bold blue]Exascale Vault: {vault.name}[/bold blue]",
+                        border_style="blue"))
+
+    for cluster in vault.vm_clusters:
+        c_tbl = Table(show_header=False, box=None, padding=(0, 2))
+        c_tbl.add_column("Label", style="info.label", no_wrap=True)
+        c_tbl.add_column("Value")
+        c_tbl.add_row("State", Text(cluster.lifecycle_state,
+                                    style=_state_style(cluster.lifecycle_state)))
+        c_tbl.add_row("GI Version", cluster.gi_version)
+        c_tbl.add_row("System Version", cluster.system_version)
+        c_tbl.add_row("OCPUs", cluster.cpu_core_count)
+        c_tbl.add_row("Memory (GB)", cluster.memory_gb)
+        c_tbl.add_row("Nodes", cluster.node_count)
+        c_tbl.add_row("Created", f"[dim]{cluster.time_created}[/dim]")
+        console.print(Panel(c_tbl,
+                            title=f"[bold]Exascale VM Cluster: {cluster.name}[/bold]",
+                            border_style="cyan"))
+        if cluster.db_homes:
+            tree = Tree("[bold]Database Details[/bold]", guide_style="dim")
+            for home in cluster.db_homes:
+                hb = tree.add(f"[bold]DB Home:[/bold] {home.name}  [cyan](v{home.db_version})[/cyan]")
+                for db in home.databases:
+                    hb.add(Text.assemble(
+                        ("Database: ", "bold"), db.name, "  State: ",
+                        Text(db.lifecycle_state, style=_state_style(db.lifecycle_state)),
+                    ))
+            console.print(Panel(tree, border_style="green"))
+
+
+def _adb_text_panel(db: "AutonomousDB") -> Table:
+    """Build a Rich table of ADB details (used by both dedicated and serverless)."""
+    tbl = Table(show_header=False, box=None, padding=(0, 2))
+    tbl.add_column("Label", style="info.label", no_wrap=True)
+    tbl.add_column("Value")
+    tbl.add_row("State", Text(db.lifecycle_state, style=_state_style(db.lifecycle_state)))
+    tbl.add_row("Compartment", db.compartment_name or db.compartment_id)
+    tbl.add_row("DB Name", db.db_name)
+    tbl.add_row("Workload", db.db_workload)
+    tbl.add_row("Version", db.db_version)
+    tbl.add_row("Compute Model", db.compute_model)
+    if db.compute_model and db.compute_model.upper() == "ECPU":
+        tbl.add_row("ECPUs", db.compute_count)
+    else:
+        tbl.add_row("OCPUs", db.cpu_core_count)
+    tbl.add_row("Storage (TB)", db.data_storage_size_in_tbs)
+    tbl.add_row("Allocated Storage (TB)", db.allocated_storage_tbs)
+    tbl.add_row("CPU Auto-Scale", str(db.is_auto_scaling_enabled))
+    tbl.add_row("Storage Auto-Scale", str(db.is_auto_scaling_for_storage_enabled))
+    tbl.add_row("License", db.license_model)
+    tbl.add_row("Backup Retention (days)", db.backup_retention_days)
+    tbl.add_row("Backup Destination", db.backup_destination)
+    if db.subnet_name and db.subnet_name != "N/A":
+        tbl.add_row("Subnet", db.subnet_name)
+    if db.private_endpoint and db.private_endpoint != "N/A":
+        tbl.add_row("Private Endpoint", db.private_endpoint)
+        tbl.add_row("Private Endpoint IP", db.private_endpoint_ip)
+    tbl.add_row("mTLS Required", str(db.is_mtls_connection_required))
+    tbl.add_row("Access Control", str(db.is_access_control_enabled))
+    tbl.add_row("Maintenance Schedule", db.maintenance_schedule_type)
+    if db.time_maintenance_begin and db.time_maintenance_begin != "N/A":
+        tbl.add_row("Next Maintenance", db.time_maintenance_begin)
+        tbl.add_row("Maintenance End", db.time_maintenance_end)
+    tbl.add_row("Data Safe", db.data_safe_status)
+    tbl.add_row("Encryption", db.encryption_type)
+    tbl.add_row("Created", f"[dim]{db.time_created}[/dim]")
+    return tbl
+
+
+def _render_adb_text(avm_clusters: list, adb_serverless: list, console: Console):
+    # Dedicated AVM clusters
+    for avm in avm_clusters:
+        tbl = Table(show_header=False, box=None, padding=(0, 2))
+        tbl.add_column("Label", style="info.label", no_wrap=True)
+        tbl.add_column("Value")
+        tbl.add_row("State", Text(avm.lifecycle_state, style=_state_style(avm.lifecycle_state)))
+        tbl.add_row("Compartment", avm.compartment_name or avm.compartment_id)
+        tbl.add_row("OCPUs", avm.cpu_core_count)
+        tbl.add_row("Available CPUs", avm.available_cpus)
+        tbl.add_row("Memory (GB)", avm.memory_size_in_gbs)
+        tbl.add_row("Created", f"[dim]{avm.time_created}[/dim]")
+        console.print(Panel(tbl,
+                            title=f"[bold blue]AVM Cluster: {avm.name}[/bold blue]",
+                            border_style="blue"))
+        for container in avm.containers:
+            c_tbl = Table(show_header=False, box=None, padding=(0, 2))
+            c_tbl.add_column("Label", style="info.label", no_wrap=True)
+            c_tbl.add_column("Value")
+            c_tbl.add_row("State", Text(container.lifecycle_state,
+                                        style=_state_style(container.lifecycle_state)))
+            c_tbl.add_row("DB Version", container.db_version)
+            c_tbl.add_row("Compute Model", container.compute_model)
+            c_tbl.add_row("Total CPUs", container.total_cpus)
+            c_tbl.add_row("Available CPUs", container.available_cpus)
+            c_tbl.add_row("Created", f"[dim]{container.time_created}[/dim]")
+            console.print(Panel(c_tbl,
+                                title=f"[bold]Container DB: {container.name}[/bold]",
+                                border_style="cyan"))
+            for db in container.databases:
+                console.print(Panel(_adb_text_panel(db),
+                                    title=f"[bold]ADB: {db.name}[/bold]",
+                                    border_style="green"))
+
+    # Serverless ADB — per-record panels
+    for db in adb_serverless:
+        console.print(Panel(_adb_text_panel(db),
+                            title=f"[bold blue]ADB-S: {db.name}[/bold blue]",
+                            border_style="blue"))
+
+
+def _render_base_db_text(system: BaseDBSystem, console: Console):
+    tbl = Table(show_header=False, box=None, padding=(0, 2))
+    tbl.add_column("Label", style="info.label", no_wrap=True)
+    tbl.add_column("Value")
+    tbl.add_row("Compartment", system.compartment_id)
+    tbl.add_row("Shape", system.shape)
+    tbl.add_row("Availability Domain", system.availability_domain)
+    tbl.add_row("State", Text(system.lifecycle_state, style=_state_style(system.lifecycle_state)))
+    tbl.add_row("CPU Cores", system.cpu_core_count)
+    tbl.add_row("Memory (GB)", system.memory_size_in_gbs)
+    tbl.add_row("Nodes", system.node_count)
+    tbl.add_row("Edition", system.database_edition)
+    tbl.add_row("License", system.license_model)
+    tbl.add_row("Hostname", system.hostname)
+    tbl.add_row("SCAN DNS", system.scan_dns_name)
+    tbl.add_row("Subnet", system.subnet_name)
+    tbl.add_row("Data Storage (GB)", system.data_storage_size_in_gbs)
+    tbl.add_row("RECO Storage (GB)", system.reco_storage_size_in_gbs)
+    try:
+        total_gb = int(float(system.data_storage_size_in_gbs)) + int(float(system.reco_storage_size_in_gbs))
+        tbl.add_row("Total Storage (GB)", str(total_gb))
+    except (ValueError, TypeError):
+        pass
+    tbl.add_row("Storage Performance", system.storage_volume_performance_mode)
+    tbl.add_row("Time Zone", system.time_zone)
+    tbl.add_row("Maintenance Preference", system.maintenance_preference)
+    tbl.add_row("Patching Mode", system.maintenance_patching_mode)
+    if system.maintenance_window_schedule != "N/A":
+        tbl.add_row("Maintenance Schedule", system.maintenance_window_schedule)
+    tbl.add_row("Created", f"[dim]{system.time_created}[/dim]")
+    console.print(Panel(tbl, title=f"[bold blue]DB System: {system.name}[/bold blue]",
+                        border_style="blue"))
+
+    # DB Nodes table
+    if system.db_nodes:
+        node_tbl = Table(title="DB Nodes", box=box.SIMPLE_HEAVY, show_header=True,
+                         header_style="bold magenta", expand=False)
+        node_tbl.add_column("Hostname", no_wrap=True)
+        node_tbl.add_column("State", no_wrap=True)
+        node_tbl.add_column("Fault Domain")
+        node_tbl.add_column("CPUs", justify="right")
+        node_tbl.add_column("Mem (GB)", justify="right")
+        node_tbl.add_column("IP")
+        node_tbl.add_column("Backup IP")
+        for n in system.db_nodes:
+            node_tbl.add_row(
+                n.hostname,
+                Text(n.lifecycle_state, style=_state_style(n.lifecycle_state)),
+                n.fault_domain,
+                str(n.cpu_core_count), str(n.memory_size_in_gbs),
+                n.ip_address, n.backup_ip_address,
+            )
+        console.print(node_tbl)
+
+    if system.db_homes:
+        tree = Tree("[bold]Database Details[/bold]", guide_style="dim")
+        for home in system.db_homes:
+            hb = tree.add(f"[bold]DB Home:[/bold] {home.name}  [cyan](v{home.db_version})[/cyan]")
+            for db in home.databases:
+                db_br = hb.add(Text.assemble(
+                    ("Database: ", "bold"), db.name,
+                    f"  ({db.db_unique_name})" if db.db_unique_name not in (db.name, "N/A") else "",
+                    "  State: ",
+                    Text(db.lifecycle_state, style=_state_style(db.lifecycle_state)),
+                    f"  Charset: {db.character_set}",
+                ))
+                db_br.add(f"[dim]Encryption:[/dim] {db.encryption}")
+                if db.backup_enabled != "N/A":
+                    db_br.add(f"[dim]Backup:[/dim] enabled={db.backup_enabled}"
+                              f"  Window: {db.backup_window}"
+                              f"  Retention: {db.recovery_window_days} days")
+        console.print(Panel(tree, border_style="green"))
+
+    # Available patches
+    if system.available_patches:
+        pat_tbl = Table(title="Available Patches", box=box.SIMPLE_HEAVY, show_header=True,
+                        header_style="bold yellow", expand=False)
+        pat_tbl.add_column("Version")
+        pat_tbl.add_column("Type")
+        pat_tbl.add_column("Description")
+        pat_tbl.add_column("Available Actions")
+        pat_tbl.add_column("Released")
+        for p in system.available_patches:
+            pat_tbl.add_row(p.version, p.patch_type, p.description,
+                            p.available_actions, p.time_released)
+        console.print(pat_tbl)
+
+    # Patch history
+    if system.patch_history:
+        hist_tbl = Table(title="Patch History", box=box.SIMPLE_HEAVY, show_header=True,
+                         header_style="bold cyan", expand=False)
+        hist_tbl.add_column("Patch ID")
+        hist_tbl.add_column("Description")
+        hist_tbl.add_column("Action")
+        hist_tbl.add_column("State")
+        hist_tbl.add_column("Started")
+        hist_tbl.add_column("Ended")
+        for p in system.patch_history:
+            hist_tbl.add_row(
+                p.patch_id, p.description, p.action,
+                Text(p.lifecycle_state, style=_state_style(p.lifecycle_state)),
+                p.time_started, p.time_ended,
+            )
+        console.print(hist_tbl)
+
+    # Available upgrades
+    if system.available_upgrades:
+        upg_tbl = Table(title="Available Upgrades", box=box.SIMPLE_HEAVY, show_header=True,
+                        header_style="bold green", expand=False)
+        upg_tbl.add_column("Component")
+        upg_tbl.add_column("OS Version")
+        upg_tbl.add_column("GI Version")
+        for u in system.available_upgrades:
+            upg_tbl.add_row(u.component, u.os_version, u.gi_version)
+        console.print(upg_tbl)
+
+    # Upgrade history
+    if system.upgrade_history:
+        ugh_tbl = Table(title="Upgrade History", box=box.SIMPLE_HEAVY, show_header=True,
+                        header_style="bold blue", expand=False)
+        ugh_tbl.add_column("Action")
+        ugh_tbl.add_column("State")
+        ugh_tbl.add_column("Started")
+        ugh_tbl.add_column("Ended")
+        for u in system.upgrade_history:
+            ugh_tbl.add_row(
+                u.action,
+                Text(u.lifecycle_state, style=_state_style(u.lifecycle_state)),
+                u.time_started, u.time_ended,
+            )
+        console.print(ugh_tbl)
+
+
+def _render_infra_text(infra: ExadataInfrastructure, console: Console):
+    tbl = Table(show_header=False, box=None, padding=(0, 2))
+    tbl.add_column("Label", style="info.label", no_wrap=True)
+    tbl.add_column("Value")
+
+    tbl.add_row("Infrastructure", f"[bold]{infra.name}[/bold]")
+    if infra.compartment_name:
+        tbl.add_row("Compartment", infra.compartment_name)
+    tbl.add_row("Shape", infra.shape)
+    tbl.add_row("Created", f"[dim]{infra.time_created}[/dim]")
+    tbl.add_row("Compute", f"{infra.compute_count} Nodes  |  {infra.max_cpu_count} OCPUs")
+    tbl.add_row("Storage", f"{infra.storage_count} Nodes  |  {infra.storage_size_tb} TB  |  Server v{infra.storage_server_version}")
+    tbl.add_row("DB Server Version", f"v{infra.db_server_version}")
+    tbl.add_row("Customer Contacts", infra.customer_contacts)
+    tbl.add_row("Availability Domain", infra.availability_domain)
+    tbl.add_row("Subscription", infra.subscription_id)
+
+    # Available updates
+    updates = []
+    if infra.monthly_db_server_version != "N/A" and infra.monthly_db_server_version != infra.db_server_version:
+        updates.append(f"DB Server: v{infra.db_server_version} → v{infra.monthly_db_server_version}")
+    if infra.monthly_storage_server_version != "N/A" and infra.monthly_storage_server_version != infra.storage_server_version:
+        updates.append(f"Storage Server: v{infra.storage_server_version} → v{infra.monthly_storage_server_version}")
+    if updates:
+        tbl.add_row("Updates Available", Text("  |  ".join(updates), style="bold yellow"))
+    else:
+        tbl.add_row("Updates Available", Text("Up to date", style="bold green"))
+
+    # Maintenance schedule
+    if infra.next_maintenance:
+        m = infra.next_maintenance
+        parts = [m.time_scheduled, m.maintenance_subtype]
+        if m.patching_mode != "N/A":
+            parts.append(f"({m.patching_mode})")
+        targets = []
+        if m.target_db_server_version != "N/A":
+            targets.append(f"DB: v{m.target_db_server_version}")
+        if m.target_storage_server_version != "N/A":
+            targets.append(f"Storage: v{m.target_storage_server_version}")
+        if targets:
+            parts.append(f"→ {' / '.join(targets)}")
+        parts.append(f"[{m.lifecycle_state}]")
+        tbl.add_row("Next Maintenance", Text("  ".join(parts), style=_state_style(m.lifecycle_state)))
+    else:
+        tbl.add_row("Next Maintenance", Text("None scheduled", style="dim"))
+
+    if infra.last_maintenance:
+        m = infra.last_maintenance
+        tbl.add_row("Last Maintenance", Text(
+            f"{m.time_scheduled}  {m.maintenance_subtype}  {m.lifecycle_state}",
+            style=_state_style(m.lifecycle_state),
+        ))
+
+    console.print(Panel(tbl, title=f"[bold blue]{infra.name}[/bold blue]", border_style="blue"))
+
+    # Capacity Available table
+    cap = _capacity_summary(infra)
+    cap_tbl = Table(title="Capacity Available", show_header=True, header_style="bold cyan")
+    cap_tbl.add_column("Resource", style="info.label")
+    cap_tbl.add_column("Total", justify="right")
+    cap_tbl.add_column("Used", justify="right")
+    cap_tbl.add_column("Available", justify="right")
+
+    def _avail_style(val):
+        if val is None:
+            return "dim"
+        return "bold green" if val > 0 else "bold red"
+
+    cap_tbl.add_row(cap["cpu_label"], _fmt_num(cap["total_cpu"]), _fmt_num(cap["used_cpu"]),
+                     Text(_fmt_num(cap["avail_cpu"]), style=_avail_style(cap["avail_cpu"])))
+    cap_tbl.add_row("Memory (GB)", _fmt_num(cap["total_mem_gb"]), _fmt_num(cap["used_mem_gb"]),
+                     Text(_fmt_num(cap["avail_mem_gb"]), style=_avail_style(cap["avail_mem_gb"])))
+    cap_tbl.add_row("Local/OS (GB)", _fmt_num(cap["total_local_gb"]), _fmt_num(cap["used_local_gb"]),
+                     Text(_fmt_num(cap["avail_local_gb"]), style=_avail_style(cap["avail_local_gb"])))
+    cap_tbl.add_row("ASM Storage (TB)", _fmt_num(cap["total_asm_tb"]), _fmt_num(cap["used_asm_tb"]),
+                     Text(_fmt_num(cap["avail_asm_tb"]), style=_avail_style(cap["avail_asm_tb"])))
+
+    console.print(Panel(cap_tbl, border_style="green"))
+
+    for vm in infra.vm_clusters:
+        _render_vm_cluster_text(vm, console)
+
+
+def _render_vm_cluster_text(vm: VMCluster, console: Console):
+    state_txt = Text(vm.lifecycle_state, style=_state_style(vm.lifecycle_state))
+
+    tbl = Table(show_header=False, box=None, padding=(0, 2))
+    tbl.add_column("Label", style="info.label", no_wrap=True)
+    tbl.add_column("Value")
+
+    tbl.add_row("Version", vm.system_version)
+    tbl.add_row("State", state_txt)
+    tbl.add_row("OCPUs", vm.cpu_core_count)
+    tbl.add_row("Memory", f"{vm.memory_gb} GB")
+    tbl.add_row("Node Count", vm.node_count)
+    tbl.add_row("Local Storage", f"{vm.db_node_storage_size_in_gbs} GB")
+    tbl.add_row("License", vm.license_model)
+    tbl.add_row("Data Diskgroup %", f"{vm.data_storage_pct}%")
+    tbl.add_row("SCAN DNS", vm.scan_dns_name)
+    tbl.add_row("SCAN IPs", vm.scan_ips)
+    tbl.add_row("SCAN Port", f"{vm.scan_port}  TCPS: {vm.scan_tls_port}")
+    tbl.add_row("NSGs", vm.nsg_ids)
+    tbl.add_row("Cluster Name", vm.cluster_hostname)
+    tbl.add_row("Storage", f"{vm.cluster_storage_size_tb} TB")
+    tbl.add_row("Client Subnet", f"{vm.client_subnet.name}  CIDR: {vm.client_subnet.cidr_block}")
+    tbl.add_row("Backup Subnet", f"{vm.backup_subnet.name}  CIDR: {vm.backup_subnet.cidr_block}")
+    tbl.add_row("GI Version", vm.gi_version)
+    tbl.add_row("Created", f"[dim]{vm.time_created}[/dim]")
+
+    # Multicloud / Subscription
+    tbl.add_row("Availability Domain", vm.availability_domain)
+    tbl.add_row("Cloud Provider(s)", vm.cloud_providers)
+    if vm.zone_id != "N/A":
+        tbl.add_row("Zone ID", vm.zone_id)
+    tbl.add_row("Subscription", vm.subscription_id)
+    if vm.tde_key_store_type != "N/A":
+        tbl.add_row("TDE Key Store", vm.tde_key_store_type)
+
+    # Available updates
+    if vm.available_updates:
+        update_parts = []
+        for u in vm.available_updates:
+            update_parts.append(f"{u.update_type}: v{u.version} (released {u.time_released}) [{u.lifecycle_state}]")
+        tbl.add_row("Available Updates", Text("\n".join(update_parts), style="bold yellow"))
+    else:
+        tbl.add_row("Available Updates", Text("Up to date", style="bold green"))
+
+    console.print(Panel(tbl, title=f"[bold]VM Cluster: {vm.name}[/bold]", border_style="cyan"))
+
+    # DB Node Details table
+    if vm.db_nodes:
+        node_tbl = Table(show_header=True, header_style="bold cyan", title="DB Node Details")
+        node_tbl.add_column("Hostname", style="cyan")
+        node_tbl.add_column("State")
+        node_tbl.add_column("CPUs", justify="right")
+        node_tbl.add_column("Memory (GB)", justify="right")
+        node_tbl.add_column("Local Storage (GB)", justify="right")
+        node_tbl.add_column("Fault Domain")
+        node_tbl.add_column("Client IP")
+        node_tbl.add_column("Backup IP")
+        for n in vm.db_nodes:
+            node_tbl.add_row(
+                n.hostname,
+                Text(n.lifecycle_state, style=_state_style(n.lifecycle_state)),
+                n.cpu_core_count,
+                n.memory_size_in_gbs,
+                n.db_node_storage_size_in_gbs,
+                n.fault_domain,
+                n.client_ip,
+                n.backup_ip,
+            )
+        console.print(Panel(node_tbl, border_style="cyan"))
+
+    # DB Homes / Databases / PDBs as a tree
+    if vm.db_homes:
+        tree = Tree("[bold]Database Details[/bold]", guide_style="dim")
+        for home in vm.db_homes:
+            home_branch = tree.add(f"[bold]DB Home:[/bold] {home.name}  [cyan](v{home.db_version})[/cyan]")
+            for db in home.databases:
+                db_state = Text(db.lifecycle_state, style=_state_style(db.lifecycle_state))
+                db_branch = home_branch.add(Text.assemble(
+                    ("Database: ", "bold"), db.name,
+                    f"  ({db.db_unique_name})" if db.db_unique_name != db.name and db.db_unique_name != "N/A" else "",
+                    "  State: ", db_state,
+                    f"  Charset: {db.character_set}",
+                ))
+                # Data Guard
+                if db.dg_role != "None":
+                    dg_branch = db_branch.add("[dim]Data Guard[/dim]")
+                    dg_parts = [f"Role: {db.dg_role}"]
+                    if db.dg_protection_mode != "N/A":
+                        dg_parts.append(f"Mode: {db.dg_protection_mode}")
+                    if db.dg_transport_type != "N/A":
+                        dg_parts.append(f"Transport: {db.dg_transport_type}")
+                    if db.dg_apply_lag != "N/A":
+                        dg_parts.append(f"Apply Lag: {db.dg_apply_lag}")
+                    dg_branch.add("  ".join(dg_parts))
+                else:
+                    db_branch.add("[dim]Data Guard:[/dim] None")
+                # Encryption
+                db_branch.add(f"[dim]Encryption:[/dim] {db.encryption}")
+                if any(v != "N/A" for v in (db.data_storage_gb, db.reco_storage_gb, db.redo_storage_gb)):
+                    db_branch.add(
+                        f"[dim]Storage (GB):[/dim]  DATA: {db.data_storage_gb}"
+                        f"  RECO: {db.reco_storage_gb}  Redo: {db.redo_storage_gb}"
+                    )
+                # Backup config sub-branch (omit if all N/A)
+                if any(v != "N/A" for v in (
+                    db.backup_enabled, db.backup_window, db.full_backup_window,
+                    db.recovery_window_days, db.backup_destination,
+                )):
+                    bk = db_branch.add(f"[dim]Backup:[/dim] enabled={db.backup_enabled}  full={db.full_backup_day}")
+                    bk.add(f"Window: {db.backup_window}  Full Window: {db.full_backup_window}")
+                    bk.add(f"Retention: {db.recovery_window_days} days  Destination: {db.backup_destination}")
+                # Connection strings
+                if db.connection_strings:
+                    conn_branch = db_branch.add("[dim]Connection Strings[/dim]")
+                    for key, val in db.connection_strings.items():
+                        conn_branch.add(f"[bold]{key}:[/bold] {val}")
+
+                for pdb in db.pdbs:
+                    pdb_state = Text(pdb.lifecycle_state, style=_state_style(pdb.lifecycle_state))
+                    pdb_mode = Text(pdb.open_mode, style=_state_style(pdb.open_mode))
+                    pdb_parts = [f"  Restricted: {pdb.is_restricted}"]
+                    if pdb.encryption != "N/A":
+                        pdb_parts.append(f"  Encryption: {pdb.encryption}")
+                    pdb_branch = db_branch.add(Text.assemble(
+                        ("PDB: ", "bold"), pdb.name, "  State: ", pdb_state, "  Mode: ", pdb_mode,
+                        *pdb_parts,
+                    ))
+                    if pdb.node_open_modes != "N/A":
+                        pdb_branch.add(f"[dim]Node open modes:[/dim] {pdb.node_open_modes}")
+                    if pdb.connection_strings:
+                        pdb_conn = pdb_branch.add("[dim]Connection Strings[/dim]")
+                        for key, val in pdb.connection_strings.items():
+                            pdb_conn.add(f"[bold]{key}:[/bold] {val}")
+
+        console.print(Panel(tree, border_style="green"))
+
+# ---------------------------------------------------------------------------
+# HTML Renderer
+# ---------------------------------------------------------------------------
+
+def _render_topology_html(infras: list, buf: io.StringIO):
+    buf.write('  <div class="section">\n')
+    buf.write('    <h2>Deployment Topology</h2>\n')
+    buf.write('    <div class="topo-root">\n')
+    for infra in infras:
+        infra_meta = html.escape(infra.shape)
+        if infra.availability_domain != "N/A":
+            infra_meta += f" &middot; {html.escape(infra.availability_domain)}"
+        buf.write('      <div class="topo-infra">\n')
+        buf.write(
+            f'        <div class="topo-infra-header">'
+            f'{html.escape(infra.name)}'
+            f'<span class="topo-infra-meta">{infra_meta}</span>'
+            f'</div>\n'
+        )
+        if infra.vm_clusters:
+            buf.write('        <div class="topo-clusters-label">VM Clusters</div>\n')
+            buf.write('        <div class="topo-clusters">\n')
+            for vm in infra.vm_clusters:
+                state_class = _state_css_class(vm.lifecycle_state)
+                home_count = len(vm.db_homes)
+                db_count = sum(len(h.databases) for h in vm.db_homes)
+                db_badge = (f"{home_count} home{'s' if home_count != 1 else ''}"
+                            f" &middot; {db_count} DB{'s' if db_count != 1 else ''}")
+                stats_parts = []
+                if vm.cpu_core_count != "N/A":
+                    stats_parts.append(f"{html.escape(vm.cpu_core_count)} OCPUs")
+                if vm.node_count != "N/A":
+                    stats_parts.append(f"{html.escape(vm.node_count)} nodes")
+                stats = " &middot; ".join(stats_parts) if stats_parts else "N/A"
+                anchor = f"vm-{html.escape(vm.vm_cluster_id)}"
+                buf.write(
+                    f'          <a class="topo-cluster" href="#{anchor}">\n'
+                    f'            <div class="topo-cluster-name">{html.escape(vm.name)}</div>\n'
+                    f'            <div class="topo-cluster-state {state_class}">\u25cf {html.escape(vm.lifecycle_state)}</div>\n'
+                    f'            <div class="topo-cluster-stats">{stats}</div>\n'
+                    f'            <div class="topo-subnet">'
+                    f'<span class="topo-subnet-label">Client</span>'
+                    f'<span class="topo-subnet-name">{html.escape(vm.client_subnet.name)}</span>'
+                    f'<span class="topo-subnet-cidr">{html.escape(vm.client_subnet.cidr_block)}</span>'
+                    f'</div>\n'
+                    f'            <div class="topo-subnet">'
+                    f'<span class="topo-subnet-label">Backup</span>'
+                    f'<span class="topo-subnet-name">{html.escape(vm.backup_subnet.name)}</span>'
+                    f'<span class="topo-subnet-cidr">{html.escape(vm.backup_subnet.cidr_block)}</span>'
+                    f'</div>\n'
+                    f'            <div class="topo-db-badge">{db_badge}</div>\n'
+                    f'          </a>\n'
+                )
+            buf.write('        </div>\n')
+        else:
+            buf.write('        <p style="color:#94a3b8;font-size:.9em">No VM clusters</p>\n')
+        buf.write('      </div>\n')
+    buf.write('    </div>\n')
+    buf.write('  </div>\n')
+
+
+def _render_exascale_html(vaults: list, buf: io.StringIO):
+    if not vaults:
+        return
+    buf.write('  <div class="section">\n')
+    buf.write('    <h2>Exascale Database Service</h2>\n')
+    for vault in vaults:
+        state_cls = _state_css_class(vault.lifecycle_state)
+        buf.write('  <div class="sub-section">\n')
+        buf.write(f'    <h3>Exascale Storage Vault: {html.escape(vault.name)}</h3>\n')
+        buf.write('    <table>\n')
+        buf.write(_html_row("Compartment", vault.compartment_name or vault.compartment_id))
+        buf.write(_html_row("Availability Domain", vault.availability_domain))
+        buf.write(f'          <tr><td class="label">State</td>'
+                  f'<td class="{state_cls}">{html.escape(vault.lifecycle_state)}</td></tr>\n')
+        buf.write(_html_row("Total Storage (GB)", vault.total_storage_gb))
+        buf.write(_html_row("Free Storage (GB)", vault.free_storage_gb))
+        buf.write(_html_row("VM Cluster Count", vault.vm_cluster_count))
+        buf.write(_html_row("Created", vault.time_created))
+        buf.write('    </table>\n')
+        for cluster in vault.vm_clusters:
+            c_state_cls = _state_css_class(cluster.lifecycle_state)
+            buf.write('    <div class="sub-section">\n')
+            buf.write(f'      <h4>Exascale VM Cluster: {html.escape(cluster.name)}</h4>\n')
+            buf.write('      <table>\n')
+            buf.write(f'          <tr><td class="label">State</td>'
+                      f'<td class="{c_state_cls}">{html.escape(cluster.lifecycle_state)}</td></tr>\n')
+            buf.write(_html_row("GI Version", cluster.gi_version))
+            buf.write(_html_row("System Version", cluster.system_version))
+            buf.write(_html_row("OCPUs", cluster.cpu_core_count))
+            buf.write(_html_row("Memory (GB)", cluster.memory_gb))
+            buf.write(_html_row("Nodes", cluster.node_count))
+            buf.write(_html_row("Created", cluster.time_created))
+            buf.write('      </table>\n')
+            if cluster.db_homes:
+                buf.write('      <div class="sub-section">\n')
+                buf.write('        <h4>Database Details</h4>\n')
+                for home in cluster.db_homes:
+                    buf.write(f'      <details open>\n')
+                    buf.write(f'        <summary><b>DB Home:</b> {html.escape(home.name)} '
+                              f'(Version: {html.escape(home.db_version)})</summary>\n')
+                    for db in home.databases:
+                        db_class = _state_css_class(db.lifecycle_state)
+                        buf.write('        <table>\n')
+                        buf.write(_html_row("Database", db.name))
+                        if db.db_unique_name != db.name and db.db_unique_name != "N/A":
+                            buf.write(_html_row("DB Unique Name", db.db_unique_name))
+                        buf.write(f'          <tr><td class="label">Status</td>'
+                                  f'<td class="{db_class}">{html.escape(db.lifecycle_state)}</td></tr>\n')
+                        buf.write(_html_row("Character Set", db.character_set))
+                        buf.write(_html_row("Encryption", db.encryption))
+                        buf.write('        </table>\n')
+                    buf.write('      </details>\n')
+                buf.write('      </div>\n')
+            buf.write('    </div>\n')
+        buf.write('  </div>\n')
+    buf.write('  </div>\n')
+
+
+def _html_conn_details(conn: dict, buf: io.StringIO, indent: str, label: str = "Connection Strings") -> None:
+    """Emit a collapsed <details> block listing connection strings with copy buttons."""
+    if not conn:
+        return
+    buf.write(f'{indent}<details>\n')
+    buf.write(f'{indent}  <summary>{html.escape(label)}</summary>\n')
+    for k, v in conn.items():
+        v_esc = html.escape(str(v))
+        v_attr = json.dumps(str(v))          # Safe for use as a quoted HTML attribute value
+        buf.write(f'{indent}  <div class="conn-string"><span><b>{html.escape(k)}</b>: {v_esc}</span>'
+                  f'<button class="copy-btn" data-conn={v_attr} onclick="copyConn(this)">Copy</button></div>\n')
+    buf.write(f'{indent}</details>\n')
+
+
+def _render_adb_card_html(db: "AutonomousDB", buf: io.StringIO, indent: str = "    "):
+    """Write a full-detail ADB card (shared by dedicated and serverless sections)."""
+    db_cls = _state_css_class(db.lifecycle_state)
+    buf.write(f'{indent}<div class="sub-section">\n')
+    buf.write(f'{indent}  <h4>Autonomous Database: {html.escape(db.name)}</h4>\n')
+    buf.write(f'{indent}  <table>\n')
+    buf.write(f'{indent}    <tr><td class="label">State</td>'
+              f'<td class="{db_cls}">{html.escape(db.lifecycle_state)}</td></tr>\n')
+    if not db.is_dedicated:
+        buf.write(_html_row("Compartment", db.compartment_name or db.compartment_id, indent=indent + "  "))
+    buf.write(_html_row("DB Name", db.db_name, indent=indent + "  "))
+    buf.write(_html_row("Workload", db.db_workload, indent=indent + "  "))
+    buf.write(_html_row("Version", db.db_version, indent=indent + "  "))
+    buf.write(_html_row("Compute Model", db.compute_model, indent=indent + "  "))
+    # CPU: show compute_count for ECPU, cpu_core_count for OCPU
+    if db.compute_model and db.compute_model.upper() == "ECPU":
+        buf.write(_html_row("ECPUs", db.compute_count, indent=indent + "  "))
+    else:
+        buf.write(_html_row("OCPUs", db.cpu_core_count, indent=indent + "  "))
+    buf.write(_html_row("Storage (TB)", db.data_storage_size_in_tbs, indent=indent + "  "))
+    buf.write(_html_row("Allocated Storage (TB)", db.allocated_storage_tbs, indent=indent + "  "))
+    buf.write(_html_row("CPU Auto-Scale", str(db.is_auto_scaling_enabled), indent=indent + "  "))
+    buf.write(_html_row("Storage Auto-Scale", str(db.is_auto_scaling_for_storage_enabled), indent=indent + "  "))
+    buf.write(_html_row("License", db.license_model, indent=indent + "  "))
+    # Backup
+    buf.write(_html_row("Backup Retention (days)", db.backup_retention_days, indent=indent + "  "))
+    buf.write(_html_row("Backup Destination", db.backup_destination, indent=indent + "  "))
+    # Network
+    if db.subnet_name and db.subnet_name != "N/A":
+        buf.write(_html_row("Subnet", db.subnet_name, indent=indent + "  "))
+    if db.private_endpoint and db.private_endpoint != "N/A":
+        buf.write(_html_row("Private Endpoint", db.private_endpoint, indent=indent + "  "))
+        buf.write(_html_row("Private Endpoint IP", db.private_endpoint_ip, indent=indent + "  "))
+    buf.write(_html_row("mTLS Required", str(db.is_mtls_connection_required), indent=indent + "  "))
+    buf.write(_html_row("Access Control", str(db.is_access_control_enabled), indent=indent + "  "))
+    # Maintenance
+    buf.write(_html_row("Maintenance Schedule", db.maintenance_schedule_type, indent=indent + "  "))
+    if db.time_maintenance_begin and db.time_maintenance_begin != "N/A":
+        buf.write(_html_row("Next Maintenance", db.time_maintenance_begin, indent=indent + "  "))
+        buf.write(_html_row("Maintenance End", db.time_maintenance_end, indent=indent + "  "))
+    # Data Safe & Encryption
+    buf.write(_html_row("Data Safe", db.data_safe_status, indent=indent + "  "))
+    buf.write(_html_row("Encryption", db.encryption_type, indent=indent + "  "))
+    buf.write(_html_row("Created", db.time_created, indent=indent + "  "))
+    buf.write(f'{indent}  </table>\n')
+    _html_conn_details(db.connection_strings, buf, indent + "  ")
+    buf.write(f'{indent}</div>\n')
+
+
+def _render_adb_html(avm_clusters: list, adb_serverless: list, buf: io.StringIO):
+    if not avm_clusters and not adb_serverless:
+        return
+    buf.write('  <div class="section">\n')
+    buf.write('    <h2>Autonomous Database</h2>\n')
+
+    if avm_clusters:
+        buf.write('    <h3>Dedicated (AVM Cluster &#8594; Container &#8594; ADB)</h3>\n')
+        for avm in avm_clusters:
+            state_cls = _state_css_class(avm.lifecycle_state)
+            buf.write('    <div class="sub-section">\n')
+            buf.write(f'      <h4>AVM Cluster: {html.escape(avm.name)}</h4>\n')
+            buf.write('      <table>\n')
+            buf.write(f'          <tr><td class="label">State</td>'
+                      f'<td class="{state_cls}">{html.escape(avm.lifecycle_state)}</td></tr>\n')
+            buf.write(_html_row("Compartment", avm.compartment_name or avm.compartment_id))
+            buf.write(_html_row("OCPUs", avm.cpu_core_count))
+            buf.write(_html_row("Available CPUs", avm.available_cpus))
+            buf.write(_html_row("Memory (GB)", avm.memory_size_in_gbs))
+            buf.write(_html_row("Created", avm.time_created))
+            buf.write('      </table>\n')
+            for container in avm.containers:
+                c_state_cls = _state_css_class(container.lifecycle_state)
+                buf.write('      <div class="sub-section">\n')
+                buf.write(f'        <h4>Container DB: {html.escape(container.name)}</h4>\n')
+                buf.write('        <table>\n')
+                buf.write(f'          <tr><td class="label">State</td>'
+                          f'<td class="{c_state_cls}">{html.escape(container.lifecycle_state)}</td></tr>\n')
+                buf.write(_html_row("DB Version", container.db_version))
+                buf.write(_html_row("Compute Model", container.compute_model))
+                buf.write(_html_row("Total CPUs", container.total_cpus))
+                buf.write(_html_row("Available CPUs", container.available_cpus))
+                buf.write(_html_row("Created", container.time_created))
+                buf.write('        </table>\n')
+                for db in container.databases:
+                    _render_adb_card_html(db, buf, indent="        ")
+                buf.write('      </div>\n')
+            buf.write('    </div>\n')
+
+    if adb_serverless:
+        buf.write('    <h3>Autonomous Database Serverless (ADB-S)</h3>\n')
+        for db in adb_serverless:
+            _render_adb_card_html(db, buf, indent="    ")
+
+    buf.write('  </div>\n')
+
+
+def _render_base_db_html(base_systems: list, buf: io.StringIO):
+    if not base_systems:
+        return
+    buf.write('  <div class="section">\n')
+    buf.write('    <h2>Base Database Service (DB Systems)</h2>\n')
+    for system in base_systems:
+        state_cls = _state_css_class(system.lifecycle_state)
+        buf.write('    <div class="sub-section">\n')
+        buf.write(f'      <h3>DB System: {html.escape(system.name)}</h3>\n')
+        buf.write('      <table>\n')
+        buf.write(_html_row("Compartment", system.compartment_name or system.compartment_id))
+        buf.write(_html_row("Shape", system.shape))
+        buf.write(_html_row("Availability Domain", system.availability_domain))
+        buf.write(f'          <tr><td class="label">State</td>'
+                  f'<td class="{state_cls}">{html.escape(system.lifecycle_state)}</td></tr>\n')
+        buf.write(_html_row("CPU Cores", system.cpu_core_count))
+        buf.write(_html_row("Memory (GB)", system.memory_size_in_gbs))
+        buf.write(_html_row("Nodes", system.node_count))
+        buf.write(_html_row("Edition", system.database_edition))
+        buf.write(_html_row("License", system.license_model))
+        buf.write(_html_row("Hostname", system.hostname))
+        buf.write(_html_row("SCAN DNS", system.scan_dns_name))
+        buf.write(_html_row("Subnet", system.subnet_name))
+        buf.write(_html_row("Data Storage (GB)", system.data_storage_size_in_gbs))
+        buf.write(_html_row("RECO Storage (GB)", system.reco_storage_size_in_gbs))
+        try:
+            total_gb = int(float(system.data_storage_size_in_gbs)) + int(float(system.reco_storage_size_in_gbs))
+            buf.write(_html_row("Total Storage (GB)", str(total_gb)))
+        except (ValueError, TypeError):
+            pass
+        buf.write(_html_row("Storage Performance", system.storage_volume_performance_mode))
+        buf.write(_html_row("Time Zone", system.time_zone))
+        buf.write(_html_row("Maintenance Preference", system.maintenance_preference))
+        buf.write(_html_row("Patching Mode", system.maintenance_patching_mode))
+        if system.maintenance_window_schedule != "N/A":
+            buf.write(_html_row("Maintenance Schedule", system.maintenance_window_schedule))
+        buf.write(_html_row("Created", system.time_created))
+        buf.write('      </table>\n')
+
+        # DB Nodes
+        if system.db_nodes:
+            buf.write('      <div class="sub-section">\n')
+            buf.write('        <h4>DB Nodes</h4>\n')
+            buf.write('        <table>\n')
+            buf.write('          <tr>'
+                      '<td class="label">Hostname</td>'
+                      '<td class="label">State</td>'
+                      '<td class="label">Fault Domain</td>'
+                      '<td class="label">CPUs</td>'
+                      '<td class="label">Memory (GB)</td>'
+                      '<td class="label">IP</td>'
+                      '<td class="label">Backup IP</td>'
+                      '</tr>\n')
+            for node in system.db_nodes:
+                n_cls = _state_css_class(node.lifecycle_state)
+                buf.write(
+                    f'          <tr>'
+                    f'<td>{html.escape(node.hostname)}</td>'
+                    f'<td class="{n_cls}">{html.escape(node.lifecycle_state)}</td>'
+                    f'<td>{html.escape(node.fault_domain)}</td>'
+                    f'<td>{html.escape(node.cpu_core_count)}</td>'
+                    f'<td>{html.escape(node.memory_size_in_gbs)}</td>'
+                    f'<td>{html.escape(node.ip_address)}</td>'
+                    f'<td>{html.escape(node.backup_ip_address)}</td>'
+                    f'</tr>\n'
+                )
+            buf.write('        </table>\n')
+            buf.write('      </div>\n')
+
+        # Available patches
+        if system.available_patches:
+            buf.write('      <details>\n')
+            buf.write(f'        <summary>Available Patches ({len(system.available_patches)})</summary>\n')
+            buf.write('        <table>\n')
+            buf.write('          <tr>'
+                      '<td class="label">Version</td><td class="label">Type</td>'
+                      '<td class="label">Description</td><td class="label">Available Actions</td>'
+                      '<td class="label">Last Action</td><td class="label">Released</td></tr>\n')
+            for p in system.available_patches:
+                buf.write(
+                    f'          <tr>'
+                    f'<td>{html.escape(p.version)}</td><td>{html.escape(p.patch_type)}</td>'
+                    f'<td>{html.escape(p.description)}</td><td>{html.escape(p.available_actions)}</td>'
+                    f'<td>{html.escape(p.last_action)}</td><td>{html.escape(p.time_released)}</td>'
+                    f'</tr>\n'
+                )
+            buf.write('        </table>\n')
+            buf.write('      </details>\n')
+
+        # Patch history
+        if system.patch_history:
+            buf.write('      <details>\n')
+            buf.write(f'        <summary>Patch History ({len(system.patch_history)})</summary>\n')
+            buf.write('        <table>\n')
+            buf.write('          <tr>'
+                      '<td class="label">Description</td><td class="label">Action</td>'
+                      '<td class="label">State</td><td class="label">Started</td>'
+                      '<td class="label">Ended</td></tr>\n')
+            for h in system.patch_history:
+                h_cls = _state_css_class(h.lifecycle_state)
+                buf.write(
+                    f'          <tr>'
+                    f'<td>{html.escape(h.description)}</td><td>{html.escape(h.action)}</td>'
+                    f'<td class="{h_cls}">{html.escape(h.lifecycle_state)}</td>'
+                    f'<td>{html.escape(h.time_started)}</td><td>{html.escape(h.time_ended)}</td>'
+                    f'</tr>\n'
+                )
+            buf.write('        </table>\n')
+            buf.write('      </details>\n')
+
+        # Available OS/GI upgrades
+        if system.available_upgrades:
+            buf.write('      <details>\n')
+            buf.write(f'        <summary>Available Upgrades ({len(system.available_upgrades)})</summary>\n')
+            buf.write('        <table>\n')
+            buf.write('          <tr>'
+                      '<td class="label">Component</td><td class="label">Target OS</td>'
+                      '<td class="label">Target GI</td></tr>\n')
+            for u in system.available_upgrades:
+                buf.write(
+                    f'          <tr>'
+                    f'<td>{html.escape(u.component)}</td>'
+                    f'<td>{html.escape(u.os_version)}</td>'
+                    f'<td>{html.escape(u.gi_version)}</td>'
+                    f'</tr>\n'
+                )
+            buf.write('        </table>\n')
+            buf.write('      </details>\n')
+
+        # Upgrade history
+        if system.upgrade_history:
+            buf.write('      <details>\n')
+            buf.write(f'        <summary>Upgrade History ({len(system.upgrade_history)})</summary>\n')
+            buf.write('        <table>\n')
+            buf.write('          <tr>'
+                      '<td class="label">Action</td><td class="label">State</td>'
+                      '<td class="label">Started</td><td class="label">Ended</td></tr>\n')
+            for uh in system.upgrade_history:
+                uh_cls = _state_css_class(uh.lifecycle_state)
+                buf.write(
+                    f'          <tr>'
+                    f'<td>{html.escape(uh.action)}</td>'
+                    f'<td class="{uh_cls}">{html.escape(uh.lifecycle_state)}</td>'
+                    f'<td>{html.escape(uh.time_started)}</td><td>{html.escape(uh.time_ended)}</td>'
+                    f'</tr>\n'
+                )
+            buf.write('        </table>\n')
+            buf.write('      </details>\n')
+
+        if system.db_homes:
+            buf.write('      <div class="sub-section">\n')
+            buf.write('        <h4>Database Details</h4>\n')
+            for home in system.db_homes:
+                buf.write(f'      <details open>\n')
+                buf.write(f'        <summary><b>DB Home:</b> {html.escape(home.name)} '
+                          f'(Version: {html.escape(home.db_version)})</summary>\n')
+                for db in home.databases:
+                    db_class = _state_css_class(db.lifecycle_state)
+                    buf.write('        <table>\n')
+                    buf.write(_html_row("Database", db.name))
+                    if db.db_unique_name != db.name and db.db_unique_name != "N/A":
+                        buf.write(_html_row("DB Unique Name", db.db_unique_name))
+                    buf.write(f'          <tr><td class="label">Status</td>'
+                              f'<td class="{db_class}">{html.escape(db.lifecycle_state)}</td></tr>\n')
+                    buf.write(_html_row("Character Set", db.character_set))
+                    # Data Guard
+                    if db.dg_role != "None" and db.dg_role != "N/A":
+                        dg_val = db.dg_role
+                        if db.dg_protection_mode != "N/A":
+                            dg_val += f"  |  Mode: {db.dg_protection_mode}"
+                        if db.dg_transport_type != "N/A":
+                            dg_val += f"  |  Transport: {db.dg_transport_type}"
+                        if db.dg_apply_lag != "N/A":
+                            dg_val += f"  |  Apply Lag: {db.dg_apply_lag}"
+                        buf.write(_html_row("Data Guard Role", dg_val))
+                    buf.write(_html_row("Encryption", db.encryption))
+                    if any(v != "N/A" for v in (db.data_storage_gb, db.reco_storage_gb, db.redo_storage_gb)):
+                        buf.write(_html_row("Storage (GB)",
+                            f"DATA: {db.data_storage_gb} | RECO: {db.reco_storage_gb} | Redo: {db.redo_storage_gb}"))
+                    buf.write(_html_row("Backups Enabled", db.backup_enabled))
+                    buf.write(_html_row("Backup Window", db.backup_window))
+                    buf.write(_html_row("Retention (days)", db.recovery_window_days))
+                    buf.write(_html_row("Backup Destination", db.backup_destination))
+                    buf.write('        </table>\n')
+                    _html_conn_details(db.connection_strings, buf, "        ")
+                    # PDB details
+                    for pdb in db.pdbs:
+                        pdb_cls = _state_css_class(pdb.lifecycle_state)
+                        pdb_mode_cls = _state_css_class(pdb.open_mode)
+                        buf.write('        <div class="sub-section">\n')
+                        buf.write(f'          <h4>PDB: {html.escape(pdb.name)}</h4>\n')
+                        buf.write('          <table>\n')
+                        buf.write(f'            <tr><td class="label">PDB State</td>'
+                                  f'<td class="{pdb_cls}">{html.escape(pdb.lifecycle_state)}</td></tr>\n')
+                        buf.write(f'            <tr><td class="label">Open Mode</td>'
+                                  f'<td class="{pdb_mode_cls}">{html.escape(pdb.open_mode)}</td></tr>\n')
+                        buf.write(_html_row("Restricted", pdb.is_restricted, indent="            "))
+                        if pdb.node_open_modes != "N/A":
+                            buf.write(_html_row("Node Open Modes", pdb.node_open_modes, indent="            "))
+                        buf.write(_html_row("Encryption", pdb.encryption, indent="            "))
+                        buf.write('          </table>\n')
+                        _html_conn_details(pdb.connection_strings, buf, "          ", "PDB Connection Strings")
+                        buf.write('        </div>\n')
+                buf.write('      </details>\n')
+            buf.write('      </div>\n')
+        buf.write('    </div>\n')
+    buf.write('  </div>\n')
+
+
+def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
+                output_file: str | None):
+    buf = io.StringIO()
+    _emit_html_header(buf)
+
+    now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
+    buf.write(f'  <h1>Oracle Database Cloud Report</h1>\n')
+    buf.write(f'  <p class="report-meta">Generated: {html.escape(now)}</p>\n')
+
+    # Collect distinct regions in insertion order
+    seen_regions: dict = {}
+    for obj in (infras + exascale_vaults + avm_clusters + adb_serverless + base_systems):
+        seen_regions.setdefault(getattr(obj, "region", "N/A"), None)
+    all_obj_regions = list(seen_regions)
+    multi_region = len(all_obj_regions) > 1
+
+    # --- Global sections: Deployment Topology + Infrastructure Summary ---
+    # These aggregate all regions so the reader gets a full picture up front.
+    if infras:
+        _render_topology_html(infras, buf)
+        if len(infras) > 1:
+            buf.write('  <div class="section">\n')
+            buf.write('    <h2>Infrastructure Summary</h2>\n')
+            buf.write('    <table>\n')
+            buf.write('      <tr>'
+                      '<td class="label">Name</td>'
+                      '<td class="label">Region</td>'
+                      '<td class="label">Compartment</td>'
+                      '<td class="label">Shape</td>'
+                      '<td class="label">State</td>'
+                      '</tr>\n')
+            for infra in infras:
+                states = set(vm.lifecycle_state for vm in infra.vm_clusters) if infra.vm_clusters else set()
+                state_str = ", ".join(sorted(states)) if states else "N/A"
+                buf.write(f'      <tr>'
+                          f'<td><a href="#{html.escape(infra.infra_id)}">{html.escape(infra.name)}</a></td>'
+                          f'<td>{html.escape(infra.region)}</td>'
+                          f'<td>{html.escape(infra.compartment_name)}</td>'
+                          f'<td>{html.escape(infra.shape)}</td>'
+                          f'<td>{html.escape(state_str)}</td>'
+                          f'</tr>\n')
+            buf.write('    </table>\n')
+            buf.write('  </div>\n')
+
+    # --- Per-region detail sections ---
+    for region in all_obj_regions:
+        r_infras     = [o for o in infras          if getattr(o, "region", "N/A") == region]
+        r_vaults     = [o for o in exascale_vaults if getattr(o, "region", "N/A") == region]
+        r_avms       = [o for o in avm_clusters    if getattr(o, "region", "N/A") == region]
+        r_serverless = [o for o in adb_serverless  if getattr(o, "region", "N/A") == region]
+        r_base       = [o for o in base_systems    if getattr(o, "region", "N/A") == region]
+
+        if multi_region:
+            buf.write(f'  <div class="region-section">\n')
+            buf.write(f'    <h2 class="region-heading">&#127758;&nbsp;{html.escape(region)}</h2>\n')
+
+        for infra in r_infras:
+            _render_infra_html(infra, buf)
+
+        _render_exascale_html(r_vaults, buf)
+        _render_adb_html(r_avms, r_serverless, buf)
+        _render_base_db_html(r_base, buf)
+
+        if multi_region:
+            buf.write('  </div>\n')
+
+    _emit_html_footer(buf)
+
+    content = buf.getvalue()
+    if output_file:
+        with open(output_file, "w", encoding="utf-8") as f:
+            f.write(content)
+    else:
+        print(content)
+
+
+def _html_row(label: str, value: str, css_class: str = "", indent: str = "          ") -> str:
+    esc_label = html.escape(label)
+    esc_value = html.escape(str(value))
+    if css_class:
+        return f'{indent}<tr><td class="label">{esc_label}</td><td class="{css_class}">{esc_value}</td></tr>\n'
+    return f'{indent}<tr><td class="label">{esc_label}</td><td>{esc_value}</td></tr>\n'
+
+
+def _render_infra_html(infra: ExadataInfrastructure, buf: io.StringIO):
+    buf.write(f'  <div class="section" id="{html.escape(infra.infra_id)}">\n')
+    buf.write(f'    <h2>Exadata Cloud Infrastructure: {html.escape(infra.name)}</h2>\n')
+    buf.write('    <table>\n')
+    if infra.compartment_name:
+        buf.write(_html_row("Compartment", infra.compartment_name))
+    buf.write(_html_row("Shape", infra.shape))
+    buf.write(_html_row("Created", infra.time_created))
+    buf.write(_html_row("Compute Nodes", infra.compute_count))
+    buf.write(_html_row("OCPUs", infra.max_cpu_count))
+    buf.write(_html_row("Storage Nodes", infra.storage_count))
+    buf.write(_html_row("Storage Size", f"{infra.storage_size_tb} TB"))
+    buf.write(_html_row("Storage Server Version", infra.storage_server_version))
+    buf.write(_html_row("DB Server Version", f"v{infra.db_server_version}"))
+    buf.write(_html_row("Customer Contacts", infra.customer_contacts))
+    buf.write(_html_row("Availability Domain", infra.availability_domain))
+    buf.write(_html_row("Subscription", infra.subscription_id))
+
+    # Available updates
+    updates = []
+    if infra.monthly_db_server_version != "N/A" and infra.monthly_db_server_version != infra.db_server_version:
+        updates.append(f"DB Server: v{infra.db_server_version} &rarr; v{html.escape(infra.monthly_db_server_version)}")
+    if infra.monthly_storage_server_version != "N/A" and infra.monthly_storage_server_version != infra.storage_server_version:
+        updates.append(f"Storage Server: v{infra.storage_server_version} &rarr; v{html.escape(infra.monthly_storage_server_version)}")
+    if updates:
+        buf.write(f'          <tr><td class="label">Updates Available</td><td class="state-other">{" | ".join(updates)}</td></tr>\n')
+    else:
+        buf.write(f'          <tr><td class="label">Updates Available</td><td class="state-available">Up to date</td></tr>\n')
+
+    # Maintenance schedule
+    if infra.next_maintenance:
+        m = infra.next_maintenance
+        parts = [html.escape(m.time_scheduled), html.escape(m.maintenance_subtype)]
+        if m.patching_mode != "N/A":
+            parts.append(f"({html.escape(m.patching_mode)})")
+        targets = []
+        if m.target_db_server_version != "N/A":
+            targets.append(f"DB: v{html.escape(m.target_db_server_version)}")
+        if m.target_storage_server_version != "N/A":
+            targets.append(f"Storage: v{html.escape(m.target_storage_server_version)}")
+        if targets:
+            parts.append(f"&rarr; {' / '.join(targets)}")
+        state_cls = _state_css_class(m.lifecycle_state)
+        buf.write(f'          <tr><td class="label">Next Maintenance</td>'
+                  f'<td>{"  ".join(parts)} <span class="{state_cls}">[{html.escape(m.lifecycle_state)}]</span></td></tr>\n')
+    else:
+        buf.write('          <tr><td class="label">Next Maintenance</td><td>None scheduled</td></tr>\n')
+
+    if infra.last_maintenance:
+        m = infra.last_maintenance
+        state_cls = _state_css_class(m.lifecycle_state)
+        buf.write(f'          <tr><td class="label">Last Maintenance</td>'
+                  f'<td>{html.escape(m.time_scheduled)}  {html.escape(m.maintenance_subtype)}  '
+                  f'<span class="{state_cls}">{html.escape(m.lifecycle_state)}</span></td></tr>\n')
+
+    buf.write('    </table>\n')
+
+    # Capacity Available table
+    cap = _capacity_summary(infra)
+
+    def _avail_class(val):
+        if val is None:
+            return ""
+        return "state-available" if val > 0 else "state-stopped"
+
+    buf.write('    <h3>Capacity Available</h3>\n')
+    buf.write('    <table>\n')
+    buf.write('      <tr><td class="label">Resource</td><td class="label">Total</td>'
+              '<td class="label">Used</td><td class="label">Available</td></tr>\n')
+    buf.write(f'      <tr><td>{html.escape(cap["cpu_label"])}</td>'
+              f'<td>{html.escape(_fmt_num(cap["total_cpu"]))}</td>'
+              f'<td>{html.escape(_fmt_num(cap["used_cpu"]))}</td>'
+              f'<td class="{_avail_class(cap["avail_cpu"])}">{html.escape(_fmt_num(cap["avail_cpu"]))}</td></tr>\n')
+    buf.write(f'      <tr><td>Memory (GB)</td>'
+              f'<td>{html.escape(_fmt_num(cap["total_mem_gb"]))}</td>'
+              f'<td>{html.escape(_fmt_num(cap["used_mem_gb"]))}</td>'
+              f'<td class="{_avail_class(cap["avail_mem_gb"])}">{html.escape(_fmt_num(cap["avail_mem_gb"]))}</td></tr>\n')
+    buf.write(f'      <tr><td>Local/OS (GB)</td>'
+              f'<td>{html.escape(_fmt_num(cap["total_local_gb"]))}</td>'
+              f'<td>{html.escape(_fmt_num(cap["used_local_gb"]))}</td>'
+              f'<td class="{_avail_class(cap["avail_local_gb"])}">{html.escape(_fmt_num(cap["avail_local_gb"]))}</td></tr>\n')
+    buf.write(f'      <tr><td>ASM Storage (TB)</td>'
+              f'<td>{html.escape(_fmt_num(cap["total_asm_tb"]))}</td>'
+              f'<td>{html.escape(_fmt_num(cap["used_asm_tb"]))}</td>'
+              f'<td class="{_avail_class(cap["avail_asm_tb"])}">{html.escape(_fmt_num(cap["avail_asm_tb"]))}</td></tr>\n')
+    buf.write('    </table>\n')
+
+    buf.write('  </div>\n')
+
+    for vm in infra.vm_clusters:
+        _render_vm_cluster_html(vm, buf)
+
+
+def _render_vm_cluster_html(vm: VMCluster, buf: io.StringIO):
+    state_class = _state_css_class(vm.lifecycle_state)
+
+    buf.write(f'  <div class="section" id="vm-{html.escape(vm.vm_cluster_id)}">\n')
+    buf.write(f'    <h2>Cloud VM Cluster: {html.escape(vm.name)}</h2>\n')
+    buf.write('    <table>\n')
+    buf.write(_html_row("Version", vm.system_version))
+    buf.write(f'          <tr><td class="label">Cluster State</td><td class="{state_class}">{html.escape(vm.lifecycle_state)}</td></tr>\n')
+    buf.write(_html_row("OCPUs", vm.cpu_core_count))
+    buf.write(_html_row("Memory", f"{vm.memory_gb} GB"))
+    buf.write(_html_row("Node Count", vm.node_count))
+    buf.write(_html_row("Local Storage", f"{vm.db_node_storage_size_in_gbs} GB"))
+    buf.write(_html_row("License", vm.license_model))
+    buf.write(_html_row("DATA DISKGROUP PCT", f"{vm.data_storage_pct}%"))
+    buf.write(_html_row("SCAN DNS", vm.scan_dns_name))
+    buf.write(_html_row("SCAN IPs", vm.scan_ips))
+    buf.write(_html_row("SCAN Listener Port", vm.scan_port))
+    buf.write(_html_row("SCAN TLS Port", vm.scan_tls_port))
+    buf.write(_html_row("Network Security Groups", vm.nsg_ids))
+    buf.write(_html_row("Cluster Name", vm.cluster_hostname))
+    buf.write(_html_row("Cluster Storage Size", f"{vm.cluster_storage_size_tb} TB"))
+    buf.write(_html_row("Client Subnet", f"{vm.client_subnet.name} (CIDR: {vm.client_subnet.cidr_block})"))
+    buf.write(_html_row("Backup Subnet", f"{vm.backup_subnet.name} (CIDR: {vm.backup_subnet.cidr_block})"))
+    buf.write(_html_row("GI Version", vm.gi_version))
+    buf.write(_html_row("Created", vm.time_created))
+    buf.write(_html_row("Availability Domain", vm.availability_domain))
+    buf.write(_html_row("Cloud Provider(s)", vm.cloud_providers))
+    if vm.zone_id != "N/A":
+        buf.write(_html_row("Zone ID", vm.zone_id))
+    buf.write(_html_row("Subscription", vm.subscription_id))
+    if vm.tde_key_store_type != "N/A":
+        buf.write(_html_row("TDE Key Store", vm.tde_key_store_type))
+
+    # Available updates
+    if vm.available_updates:
+        update_parts = []
+        for u in vm.available_updates:
+            update_parts.append(
+                f"{html.escape(u.update_type)}: v{html.escape(u.version)} "
+                f"(released {html.escape(u.time_released)}) [{html.escape(u.lifecycle_state)}]"
+            )
+        buf.write(f'          <tr><td class="label">Available Updates</td>'
+                  f'<td class="state-other">{"<br>".join(update_parts)}</td></tr>\n')
+    else:
+        buf.write(f'          <tr><td class="label">Available Updates</td>'
+                  f'<td class="state-available">Up to date</td></tr>\n')
+
+    buf.write('    </table>\n')
+
+    # DB Nodes
+    buf.write('    <div class="sub-section">\n')
+    buf.write('      <h3>DB Node Details</h3>\n')
+    if vm.db_nodes:
+        buf.write('      <div class="node-cards">\n')
+        for n in vm.db_nodes:
+            state_cls = _state_css_class(n.lifecycle_state)
+            buf.write(
+                f'        <div class="node-card">\n'
+                f'          <div class="node-card-header">'
+                f'<span class="node-hostname">{html.escape(n.hostname)}</span>'
+                f'<span class="{state_cls}">{html.escape(n.lifecycle_state)}</span>'
+                f'</div>\n'
+                f'          <div class="node-card-grid">\n'
+                f'            <div class="node-kv"><span class="node-k">CPUs</span><span class="node-v">{html.escape(n.cpu_core_count)}</span></div>\n'
+                f'            <div class="node-kv"><span class="node-k">Memory (GB)</span><span class="node-v">{html.escape(n.memory_size_in_gbs)}</span></div>\n'
+                f'            <div class="node-kv"><span class="node-k">Local Storage (GB)</span><span class="node-v">{html.escape(n.db_node_storage_size_in_gbs)}</span></div>\n'
+                f'            <div class="node-kv"><span class="node-k">Fault Domain</span><span class="node-v">{html.escape(n.fault_domain)}</span></div>\n'
+                f'            <div class="node-kv"><span class="node-k">Client IP</span><span class="node-v">{html.escape(n.client_ip)}</span></div>\n'
+                f'            <div class="node-kv"><span class="node-k">Backup IP</span><span class="node-v">{html.escape(n.backup_ip)}</span></div>\n'
+                f'          </div>\n'
+                f'        </div>\n'
+            )
+        buf.write('      </div>\n')
+    else:
+        buf.write('      <p>N/A</p>\n')
+    buf.write('    </div>\n')
+
+    # DB Homes
+    if vm.db_homes:
+        buf.write('    <div class="sub-section">\n')
+        buf.write('      <h3>Database Details</h3>\n')
+        for home in vm.db_homes:
+            buf.write(f'      <details open>\n')
+            buf.write(f'        <summary><b>DB Home:</b> {html.escape(home.name)} (Version: {html.escape(home.db_version)})</summary>\n')
+            for db in home.databases:
+                db_class = _state_css_class(db.lifecycle_state)
+                buf.write('        <table>\n')
+                buf.write(_html_row("Database", db.name))
+                if db.db_unique_name != db.name and db.db_unique_name != "N/A":
+                    buf.write(_html_row("DB Unique Name", db.db_unique_name))
+                buf.write(f'          <tr><td class="label">Status</td><td class="{db_class}">{html.escape(db.lifecycle_state)}</td></tr>\n')
+                buf.write(_html_row("Character Set", db.character_set))
+                # Data Guard
+                if db.dg_role != "None" and db.dg_role != "N/A":
+                    dg_val = db.dg_role
+                    if db.dg_protection_mode != "N/A":
+                        dg_val += f"  |  Mode: {db.dg_protection_mode}"
+                    if db.dg_transport_type != "N/A":
+                        dg_val += f"  |  Transport: {db.dg_transport_type}"
+                    if db.dg_apply_lag != "N/A":
+                        dg_val += f"  |  Apply Lag: {db.dg_apply_lag}"
+                    buf.write(_html_row("Data Guard Role", dg_val))
+                else:
+                    buf.write(_html_row("Data Guard", "None"))
+                buf.write(_html_row("Encryption", db.encryption))
+                if any(v != "N/A" for v in (db.data_storage_gb, db.reco_storage_gb, db.redo_storage_gb)):
+                    buf.write(_html_row("Storage (GB)",
+                        f"DATA: {db.data_storage_gb} | RECO: {db.reco_storage_gb} | Redo: {db.redo_storage_gb}"))
+                buf.write(_html_row("Backups Enabled", db.backup_enabled))
+                buf.write(_html_row("Full Backup Day", db.full_backup_day))
+                buf.write(_html_row("Backup Window", db.backup_window))
+                buf.write(_html_row("Full Backup Window", db.full_backup_window))
+                buf.write(_html_row("Retention (days)", db.recovery_window_days))
+                buf.write(_html_row("Backup Destination", db.backup_destination))
+                buf.write('          <tr><td class="label">Connection Strings</td><td>')
+                if db.connection_strings:
+                    for k, v in db.connection_strings.items():
+                        v_esc = html.escape(str(v))
+                        v_attr = json.dumps(str(v))
+                        buf.write(f'<div class="conn-string"><span><b>{html.escape(k)}</b>: {v_esc}</span>'
+                                  f'<button class="copy-btn" data-conn={v_attr} onclick="copyConn(this)">Copy</button></div>')
+                else:
+                    buf.write('N/A')
+                buf.write('</td></tr>\n')
+                buf.write('        </table>\n')
+
+                for pdb in db.pdbs:
+                    pdb_class = _state_css_class(pdb.lifecycle_state)
+                    pdb_mode_class = _state_css_class(pdb.open_mode)
+                    buf.write('        <table>\n')
+                    buf.write(_html_row("PDB", pdb.name))
+                    buf.write(f'          <tr><td class="label">PDB State</td><td class="{pdb_class}">{html.escape(pdb.lifecycle_state)}</td></tr>\n')
+                    buf.write(f'          <tr><td class="label">Open Mode</td><td class="{pdb_mode_class}">{html.escape(pdb.open_mode)}</td></tr>\n')
+                    buf.write(_html_row("Restricted", pdb.is_restricted))
+                    if pdb.node_open_modes != "N/A":
+                        buf.write(_html_row("Node Open Modes", pdb.node_open_modes))
+                    buf.write(_html_row("Encryption", pdb.encryption))
+                    buf.write('          <tr><td class="label">PDB Connection Strings</td><td>')
+                    if pdb.connection_strings:
+                        for k, v in pdb.connection_strings.items():
+                            v_esc = html.escape(str(v))
+                            v_attr = json.dumps(str(v))
+                            buf.write(f'<div class="conn-string"><span><b>{html.escape(k)}</b>: {v_esc}</span>'
+                                      f'<button class="copy-btn" data-conn={v_attr} onclick="copyConn(this)">Copy</button></div>')
+                    else:
+                        buf.write('N/A')
+                    buf.write('</td></tr>\n')
+                    buf.write('        </table>\n')
+
+            buf.write('      </details>\n')
+        buf.write('    </div>\n')
+
+    buf.write('  </div>\n')
+
+
+def _emit_html_header(buf: io.StringIO):
+    buf.write("""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Oracle Database Cloud Report</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #ffffff; color: #334155; line-height: 1.6; padding: 24px; }
+  .report-container { max-width: 1100px; margin: 0 auto; }
+  h1 { color: #0f172a; border-bottom: 3px solid #6366f1; padding-bottom: 10px; margin-bottom: 20px; font-size: 1.6em; }
+  h2 { color: #1e293b; border-bottom: 2px solid #a5b4fc; padding-bottom: 6px; margin: 25px 0 12px 0; font-size: 1.3em; }
+  h3 { color: #334155; margin: 18px 0 8px 0; font-size: 1.1em; }
+  h4 { color: #64748b; margin: 12px 0 6px 0; font-size: 1em; }
+  .section { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 20px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.04), 0 1px 2px rgba(0,0,0,0.02); }
+  .sub-section { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 14px; margin: 10px 0; }
+  table { width: 100%; border-collapse: collapse; margin: 8px 0; }
+  table td { padding: 6px 12px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
+  table tr:nth-child(even) { background: #f8fafc; }
+  td.label { font-weight: 600; color: #475569; white-space: nowrap; width: 220px; }
+  .state-available { color: #16a34a; font-weight: 700; }
+  .state-stopped { color: #dc2626; font-weight: 700; }
+  .state-other { color: #d97706; font-weight: 700; }
+  .node-detail { display: inline-block; background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 4px; padding: 3px 8px; margin: 2px 4px 2px 0; font-size: 0.92em; color: #0c4a6e; }
+  .conn-string { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 0.85em; word-break: break-all; background: #f8fafc; border: 1px solid #e2e8f0; padding: 3px 6px; border-radius: 3px; display: flex; align-items: flex-start; gap: 6px; margin: 2px 0; }
+  .conn-string span { flex: 1; }
+  .copy-btn { flex-shrink: 0; background: none; border: 1px solid #cbd5e1; border-radius: 3px; padding: 1px 6px; font-size: 0.78em; cursor: pointer; color: #64748b; line-height: 1.6; }
+  .copy-btn:hover { background: #e0e7ff; border-color: #6366f1; color: #4338ca; }
+  .copy-btn.copied { background: #dcfce7; border-color: #16a34a; color: #15803d; }
+  .report-meta { color: #94a3b8; font-size: 0.9em; margin-bottom: 15px; }
+  details { margin: 8px 0; }
+  summary { cursor: pointer; font-size: 1em; padding: 6px 0; color: #4338ca; font-weight: 500; }
+  summary:hover { color: #6366f1; }
+  a { color: #4f46e5; text-decoration: none; }
+  a:hover { color: #6366f1; text-decoration: underline; }
+  @media (max-width: 768px) { td.label { width: auto; display: block; } table td { display: block; width: 100%; } }
+  /* Topology diagram */
+  .topo-root { display: flex; flex-direction: column; gap: 16px; }
+  .topo-infra { border: 2px solid #c7d2fe; border-radius: 8px; padding: 14px 16px; background: #f8fafc; }
+  .topo-infra-header { font-weight: 700; font-size: 1.05em; color: #1e3a5f; margin-bottom: 10px; }
+  .topo-infra-meta { font-weight: 400; font-size: 0.85em; color: #64748b; margin-left: 10px; }
+  .topo-clusters-label { font-size: .72em; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: #64748b; margin-bottom: 6px; }
+  .topo-clusters { display: flex; flex-wrap: wrap; gap: 12px; }
+  .topo-cluster { border: 1.5px solid #94a3b8; border-radius: 6px; padding: 10px 14px; background: #fff; min-width: 200px; text-decoration: none; color: inherit; transition: box-shadow .15s, border-color .15s; display: block; }
+  .topo-cluster:hover { box-shadow: 0 2px 10px rgba(99,102,241,0.18); border-color: #6366f1; }
+  .topo-cluster-name { font-weight: 700; font-size: .95em; color: #1e293b; margin-bottom: 4px; }
+  .topo-cluster-state { font-size: .82em; margin-bottom: 6px; }
+  .topo-cluster-stats { font-size: .82em; color: #475569; margin-bottom: 8px; border-bottom: 1px solid #f1f5f9; padding-bottom: 6px; }
+  .topo-subnet { font-size: .80em; margin-bottom: 6px; }
+  .topo-subnet-label { display: inline-block; font-size: .72em; font-weight: 700; color: #fff; background: #6366f1; border-radius: 3px; padding: 1px 5px; margin-bottom: 3px; text-transform: uppercase; letter-spacing: .04em; }
+  .topo-subnet-name { color: #1e293b; display: block; word-break: break-word; }
+  .topo-subnet-cidr { font-family: "SFMono-Regular", Consolas, monospace; font-size: .85em; color: #4338ca; display: block; }
+  .topo-db-badge { display: inline-block; margin-top: 8px; font-size: .78em; background: #e0f2fe; color: #0369a1; border-radius: 4px; padding: 2px 7px; }
+  .node-cards { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
+  .node-card { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 14px; min-width: 240px; flex: 1 1 240px; background: #f8fafc; }
+  .node-card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid #e2e8f0; gap: 8px; }
+  .node-hostname { font-weight: 700; font-size: .95em; color: #1e293b; word-break: break-all; }
+  .node-card-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 14px; }
+  .node-kv { display: flex; flex-direction: column; }
+  .node-k { font-size: .70em; font-weight: 600; color: #64748b; text-transform: uppercase; letter-spacing: .04em; }
+  .node-v { font-size: .88em; color: #1e293b; word-break: break-all; }
+  .region-section { border-left: 4px solid #6366f1; padding-left: 16px; margin: 30px 0; }
+  .region-heading { color: #4338ca; border-bottom: 2px solid #6366f1; padding-bottom: 6px; margin: 0 0 16px 0; font-size: 1.4em; }
+</style>
+<script>
+function copyConn(btn) {
+  var text = btn.getAttribute("data-conn");
+  navigator.clipboard.writeText(text).then(function() {
+    btn.textContent = "Copied!";
+    btn.classList.add("copied");
+    setTimeout(function() { btn.textContent = "Copy"; btn.classList.remove("copied"); }, 1500);
+  });
+}
+</script>
+</head>
+<body>
+<div class="report-container">
+""")
+
+
+def _emit_html_footer(buf: io.StringIO):
+    buf.write("</div>\n</body>\n</html>\n")
+
+# ---------------------------------------------------------------------------
+# CSV Renderer
+# ---------------------------------------------------------------------------
+
+def render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
+               output_file: str | None):
+    if output_file:
+        fh = open(output_file, "w", newline="", encoding="utf-8")
+    else:
+        fh = sys.stdout
+
+    writer = csv.writer(fh, quoting=csv.QUOTE_ALL)
+
+    # Header comments
+    now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
+    for line in [
+        f"# Exadata Cloud Deployment Report - CSV Export",
+        f"# Generated: {now}",
+        "# RecordType column identifies the row type.",
+        "# INFRA / CAPACITY / MAINTENANCE / VM_CLUSTER / VM_UPDATE / DB_NODE / DB_HOME / DATABASE / PDB",
+    ]:
+        fh.write(line + "\n")
+
+    writer.writerow(["RecordType", "Col1", "Col2", "Col3", "Col4", "Col5",
+                      "Col6", "Col7", "Col8", "Col9", "Col10", "Col11",
+                      "Col12", "Col13", "Col14", "Col15", "Col16", "Col17",
+                      "Col18", "Col19", "Col20", "Col21"])
+
+    for infra in infras:
+        writer.writerow(["INFRA", infra.name, infra.shape, infra.time_created,
+                          infra.compute_count, infra.max_cpu_count,
+                          infra.storage_count, infra.storage_size_tb,
+                          infra.storage_server_version, infra.customer_contacts,
+                          infra.compartment_name,
+                          infra.db_server_version, infra.monthly_db_server_version,
+                          infra.monthly_storage_server_version,
+                          infra.availability_domain, infra.subscription_id])
+
+        # Maintenance rows
+        for label, maint in [("NEXT", infra.next_maintenance), ("LAST", infra.last_maintenance)]:
+            if maint:
+                writer.writerow(["MAINTENANCE", infra.name, label,
+                                  maint.display_name, maint.time_scheduled,
+                                  maint.maintenance_type, maint.maintenance_subtype,
+                                  maint.patching_mode, maint.lifecycle_state,
+                                  maint.target_db_server_version,
+                                  maint.target_storage_server_version])
+
+        cap = _capacity_summary(infra)
+        writer.writerow(["CAPACITY", infra.name, cap["cpu_label"],
+                          _fmt_num(cap["total_cpu"]), _fmt_num(cap["used_cpu"]),
+                          _fmt_num(cap["avail_cpu"]),
+                          _fmt_num(cap["total_mem_gb"]), _fmt_num(cap["used_mem_gb"]),
+                          _fmt_num(cap["avail_mem_gb"]),
+                          _fmt_num(cap["total_local_gb"]), _fmt_num(cap["used_local_gb"]),
+                          _fmt_num(cap["avail_local_gb"]),
+                          _fmt_num(cap["total_asm_tb"]), _fmt_num(cap["used_asm_tb"]),
+                          _fmt_num(cap["avail_asm_tb"])])
+
+        for vm in infra.vm_clusters:
+            writer.writerow(["VM_CLUSTER", vm.name, vm.system_version,
+                              vm.lifecycle_state, vm.cpu_core_count, vm.memory_gb,
+                              vm.license_model, vm.data_storage_pct,
+                              vm.scan_dns_name, vm.scan_ips, vm.scan_port,
+                              vm.scan_tls_port, vm.nsg_ids, vm.cluster_hostname,
+                              vm.cluster_storage_size_tb,
+                              vm.client_subnet.name, vm.client_subnet.cidr_block,
+                              vm.backup_subnet.name, vm.backup_subnet.cidr_block,
+                              vm.gi_version, vm.time_created,
+                              vm.availability_domain, vm.zone_id,
+                              vm.subscription_id, vm.cloud_providers,
+                              vm.tde_key_store_type])
+
+            for u in vm.available_updates:
+                writer.writerow(["VM_UPDATE", vm.name, u.update_type, u.version,
+                                  u.description, u.time_released, u.lifecycle_state])
+
+            for n in vm.db_nodes:
+                writer.writerow(["DB_NODE", vm.name, n.hostname, n.client_ip, n.backup_ip,
+                                 n.lifecycle_state, n.cpu_core_count,
+                                 n.memory_size_in_gbs, n.db_node_storage_size_in_gbs,
+                                 n.fault_domain])
+
+            for home in vm.db_homes:
+                writer.writerow(["DB_HOME", vm.name, home.name, home.db_version])
+                for db in home.databases:
+                    conn_json = json.dumps(db.connection_strings) if db.connection_strings else "{}"
+                    writer.writerow(["DATABASE", vm.name, home.name, db.name,
+                                      db.db_unique_name, db.lifecycle_state,
+                                      db.character_set,
+                                      db.dg_role, db.dg_protection_mode,
+                                      db.dg_transport_type, db.dg_apply_lag,
+                                      db.encryption,
+                                      db.backup_enabled, db.full_backup_day,
+                                      db.backup_window, db.full_backup_window,
+                                      db.recovery_window_days, db.backup_destination,
+                                      conn_json,
+                                      db.data_storage_gb, db.reco_storage_gb, db.redo_storage_gb])
+                    for pdb in db.pdbs:
+                        pdb_conn_json = json.dumps(pdb.connection_strings) if pdb.connection_strings else "{}"
+                        writer.writerow(["PDB", vm.name, home.name, db.name,
+                                          pdb.name, pdb.lifecycle_state,
+                                          pdb.open_mode, pdb.is_restricted,
+                                          pdb.node_open_modes, pdb.encryption,
+                                          pdb_conn_json])
+
+    if output_file:
+        fh.close()
+
+# ---------------------------------------------------------------------------
+# JSON Renderer
+# ---------------------------------------------------------------------------
+
+def _json_serializer(obj):
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
+
+
+def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
+                output_file: str | None):
+    data = [asdict(i) for i in infras]
+    content = json.dumps(data, indent=2, default=_json_serializer)
+    if output_file:
+        with open(output_file, "w", encoding="utf-8") as f:
+            f.write(content)
+    else:
+        print(content)
+
+# ---------------------------------------------------------------------------
+# XLSX Renderer
+# ---------------------------------------------------------------------------
+
+def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
+                output_file: str):
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill, Alignment
+        from openpyxl.utils import get_column_letter
+    except ImportError:
+        log.error("openpyxl is required for xlsx output. Install with: pip install openpyxl")
+        sys.exit(1)
+
+    # --- Colour constants (no leading #) ---
+    CLR_HEADER_FILL = "1F3864"
+    CLR_INFRA_ALT   = "EEF2FF"
+    CLR_VM_ALT      = "ECFDF5"
+    CLR_DB_ALT      = "F8FAFC"
+    CLR_PDB_FILL    = "F0F9FF"
+    CLR_GOOD        = "15803D"
+    CLR_BAD         = "DC2626"
+    CLR_OTHER       = "D97706"
+
+    def _fill(hex_color: str) -> PatternFill:
+        return PatternFill(fill_type="solid", fgColor=hex_color)
+
+    def _state_color(state: str) -> str:
+        if state in GOOD_STATES:
+            return CLR_GOOD
+        if state in BAD_STATES:
+            return CLR_BAD
+        return CLR_OTHER
+
+    def hdr_cell(ws, row: int, col: int, value):
+        c = ws.cell(row=row, column=col, value=value)
+        c.fill = _fill(CLR_HEADER_FILL)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
+        return c
+
+    def data_cell(ws, row: int, col: int, value, fill_hex: str = None,
+                  bold: bool = False, color: str = None):
+        c = ws.cell(row=row, column=col, value=value)
+        if fill_hex:
+            c.fill = _fill(fill_hex)
+        if bold or color:
+            c.font = Font(bold=bold, color=(color or "000000"))
+        c.alignment = Alignment(wrap_text=False, vertical="top")
+        return c
+
+    def set_col_widths(ws, widths: list):
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+
+    def setup_sheet(ws):
+        ws.freeze_panes = "A2"
+        ws.row_dimensions[1].height = 30
+
+    # --- Workbook ---
+    wb = Workbook()
+    wb.remove(wb.active)  # remove default empty sheet
+
+    # ==========================================================================
+    # Sheet 1 — Infrastructure
+    # ==========================================================================
+    ws_infra = wb.create_sheet("Infrastructure")
+    setup_sheet(ws_infra)
+
+    infra_headers = [
+        "Region", "Name", "Compartment", "Shape", "Availability Domain", "Subscription", "Created",
+        "Compute Nodes", "Max CPUs", "Storage Nodes", "Storage (TB)", "Storage Server", "DB Server",
+        "Customer Contacts", "Avail. CPUs", "Avail. Memory (GB)", "Avail. Storage (TB)",
+        "Next Maint. Date", "Next Maint. Type", "Next Maint. State",
+        "Last Maint. Date", "Last Maint. State",
+    ]
+    infra_widths = [
+        16, 25, 20, 18, 20, 20, 12,
+        14, 10, 14, 12, 18, 18,
+        22, 12, 18, 18,
+        16, 16, 16,
+        16, 16,
+    ]
+    for col, h in enumerate(infra_headers, 1):
+        hdr_cell(ws_infra, 1, col, h)
+    set_col_widths(ws_infra, infra_widths)
+
+    row = 2
+    for infra in infras:
+        cap = _capacity_summary(infra)
+        nm = infra.next_maintenance
+        lm = infra.last_maintenance
+        alt = CLR_INFRA_ALT if (row % 2 == 0) else None
+        vals = [
+            infra.region,
+            infra.name,
+            infra.compartment_name,
+            infra.shape,
+            infra.availability_domain,
+            infra.subscription_id,
+            infra.time_created,
+            infra.compute_count,
+            infra.max_cpu_count,
+            infra.storage_count,
+            infra.storage_size_tb,
+            infra.storage_server_version,
+            infra.db_server_version,
+            infra.customer_contacts,
+            _fmt_num(cap["avail_cpu"]),
+            _fmt_num(cap["avail_mem_gb"]),
+            _fmt_num(cap["avail_asm_tb"]),
+            nm.time_scheduled if nm else "N/A",
+            nm.maintenance_type if nm else "N/A",
+            nm.lifecycle_state if nm else "N/A",
+            lm.time_scheduled if lm else "N/A",
+            lm.lifecycle_state if lm else "N/A",
+        ]
+        for col, v in enumerate(vals, 1):
+            data_cell(ws_infra, row, col, v, fill_hex=alt)
+        row += 1
+
+    ws_infra.auto_filter.ref = ws_infra.dimensions
+
+    # ==========================================================================
+    # Sheet 2 — VM Clusters
+    # ==========================================================================
+    ws_vm = wb.create_sheet("VM Clusters")
+    setup_sheet(ws_vm)
+
+    vm_headers = [
+        "Region", "Infrastructure", "Cluster Name", "State", "System Version", "GI Version", "Compute Model",
+        "OCPUs", "Memory (GB)", "Nodes", "Local Storage (GB)", "ASM Storage (TB)",
+        "License", "Data Diskgroup %", "SCAN DNS", "SCAN IPs", "SCAN Port", "SCAN TLS Port",
+        "NSGs", "Cluster Hostname", "Client Subnet", "Client CIDR", "Backup Subnet", "Backup CIDR",
+        "Availability Domain", "Zone", "Cloud Provider(s)", "Subscription", "TDE Key Store", "Created",
+    ]
+    vm_widths = [
+        16, 25, 25, 14, 16, 16, 14,
+        10, 12,  8, 18, 16,
+        20, 16, 30, 20, 12, 14,
+        20, 20, 20, 18, 20, 18,
+        20, 20, 16, 20, 16, 12,
+    ]
+    for col, h in enumerate(vm_headers, 1):
+        hdr_cell(ws_vm, 1, col, h)
+    set_col_widths(ws_vm, vm_widths)
+
+    row = 2
+    for infra in infras:
+        for vm in infra.vm_clusters:
+            alt = CLR_VM_ALT if (row % 2 == 0) else None
+            state = vm.lifecycle_state
+            vals = [
+                infra.region,
+                infra.name,
+                vm.name,
+                state,
+                vm.system_version,
+                vm.gi_version,
+                vm.compute_model,
+                vm.ocpu_count,
+                vm.memory_gb,
+                vm.node_count,
+                vm.db_node_storage_size_in_gbs,
+                vm.cluster_storage_size_tb,
+                vm.license_model,
+                vm.data_storage_pct,
+                vm.scan_dns_name,
+                vm.scan_ips,
+                vm.scan_port,
+                vm.scan_tls_port,
+                vm.nsg_ids,
+                vm.cluster_hostname,
+                vm.client_subnet.name,
+                vm.client_subnet.cidr_block,
+                vm.backup_subnet.name,
+                vm.backup_subnet.cidr_block,
+                vm.availability_domain,
+                vm.zone_id,
+                vm.cloud_providers,
+                vm.subscription_id,
+                vm.tde_key_store_type,
+                vm.time_created,
+            ]
+            for col, v in enumerate(vals, 1):
+                if col == 4:  # State column (shifted by +1 for Region)
+                    data_cell(ws_vm, row, col, v, fill_hex=alt, bold=True,
+                              color=_state_color(state))
+                else:
+                    data_cell(ws_vm, row, col, v, fill_hex=alt)
+            row += 1
+
+    ws_vm.auto_filter.ref = ws_vm.dimensions
+
+    # ==========================================================================
+    # Sheet 3 — DB Details
+    # ==========================================================================
+    ws_db = wb.create_sheet("DB Details")
+    setup_sheet(ws_db)
+
+    db_headers = [
+        "Region", "Infrastructure", "VM Cluster", "DB Home", "DB Version", "Type",
+        "DB Name", "DB Unique Name", "State", "Character Set",
+        "DG Role", "DG Protection Mode", "DG Transport", "DG Apply Lag", "DB Encryption",
+        "Backup Enabled", "Backup Window", "Full Backup Window", "Retention (days)", "Backup Destination",
+        "Data Storage (GB)", "RECO Storage (GB)", "Redo Storage (GB)",
+        "PDB Name", "Open Mode", "Restricted", "Node Open Modes", "PDB Encryption",
+    ]
+    db_widths = [
+        16, 25, 25, 20, 14, 10,
+        16, 22, 14, 16,
+        14, 18, 14, 14, 22,
+        14, 18, 18, 16, 20,
+        16, 16, 16,
+        16, 14, 12, 22, 16,
+    ]
+    for col, h in enumerate(db_headers, 1):
+        hdr_cell(ws_db, 1, col, h)
+    set_col_widths(ws_db, db_widths)
+
+    row = 2
+    db_row_idx = 0  # separate counter for DATABASE row alternation (PDB rows not counted)
+    for infra in infras:
+        for vm in infra.vm_clusters:
+            for home in vm.db_homes:
+                for db in home.databases:
+                    db_row_idx += 1
+                    db_alt = CLR_DB_ALT if (db_row_idx % 2 == 0) else None
+                    state = db.lifecycle_state
+                    db_vals = [
+                        infra.region,          # 1 Region
+                        infra.name,            # 2
+                        vm.name,               # 3
+                        home.name,             # 4
+                        home.db_version,       # 5
+                        "DATABASE",            # 6 Type
+                        db.name,               # 7
+                        db.db_unique_name,     # 8
+                        state,                 # 9 State
+                        db.character_set,      # 10
+                        db.dg_role,            # 11
+                        db.dg_protection_mode, # 12
+                        db.dg_transport_type,  # 13
+                        db.dg_apply_lag,       # 14
+                        db.encryption,         # 15
+                        db.backup_enabled,     # 16
+                        db.backup_window,      # 17
+                        db.full_backup_window, # 18
+                        db.recovery_window_days, # 19
+                        db.backup_destination, # 20
+                        db.data_storage_gb,    # 21 Data Storage (GB)
+                        db.reco_storage_gb,    # 22 RECO Storage (GB)
+                        db.redo_storage_gb,    # 23 Redo Storage (GB)
+                        None,                  # 24 PDB Name
+                        None,                  # 25 Open Mode
+                        None,                  # 26 Restricted
+                        None,                  # 27 Node Open Modes
+                        None,                  # 28 PDB Encryption
+                    ]
+                    for col, v in enumerate(db_vals, 1):
+                        if col == 9:
+                            data_cell(ws_db, row, col, v, fill_hex=db_alt, bold=True,
+                                      color=_state_color(state))
+                        else:
+                            data_cell(ws_db, row, col, v, fill_hex=db_alt)
+                    row += 1
+
+                    for pdb in db.pdbs:
+                        pdb_state = pdb.lifecycle_state
+                        pdb_vals = [
+                            infra.region,        # 1 Region
+                            infra.name,          # 2
+                            vm.name,             # 3
+                            home.name,           # 4
+                            home.db_version,     # 5
+                            "PDB",               # 6 Type
+                            db.name,             # 7 parent DB name
+                            db.db_unique_name,   # 8 parent DB unique name
+                            pdb_state,           # 9 State
+                            None,                # 10 Character Set
+                            None,                # 11 DG Role
+                            None,                # 12 DG Protection Mode
+                            None,                # 13 DG Transport
+                            None,                # 14 DG Apply Lag
+                            None,                # 15 DB Encryption
+                            None,                # 16 Backup Enabled
+                            None,                # 17 Backup Window
+                            None,                # 18 Full Backup Window
+                            None,                # 19 Retention (days)
+                            None,                # 20 Backup Destination
+                            None,                # 21 Data Storage (GB)
+                            None,                # 22 RECO Storage (GB)
+                            None,                # 23 Redo Storage (GB)
+                            pdb.name,            # 24 PDB Name
+                            pdb.open_mode,       # 25 Open Mode
+                            pdb.is_restricted,   # 26 Restricted
+                            pdb.node_open_modes, # 27 Node Open Modes
+                            pdb.encryption,      # 28 PDB Encryption
+                        ]
+                        for col, v in enumerate(pdb_vals, 1):
+                            if col == 9:
+                                data_cell(ws_db, row, col, v, fill_hex=CLR_PDB_FILL, bold=True,
+                                          color=_state_color(pdb_state))
+                            else:
+                                data_cell(ws_db, row, col, v, fill_hex=CLR_PDB_FILL)
+                        row += 1
+
+    ws_db.auto_filter.ref = ws_db.dimensions
+
+    # ==========================================================================
+    # Sheet 4 — Exascale
+    # ==========================================================================
+    if exascale_vaults:
+        ws_exs = wb.create_sheet("Exascale")
+        setup_sheet(ws_exs)
+        exs_headers = [
+            "Region", "Vault Name", "Compartment", "Availability Domain", "Vault State",
+            "Total Storage (GB)", "Free Storage (GB)",
+            "VM Cluster", "Cluster State", "OCPUs", "Memory (GB)", "Nodes",
+            "GI Version", "System Version", "DB Homes", "DB Count", "Created",
+        ]
+        exs_widths = [16, 25, 22, 22, 14, 16, 16, 25, 14, 10, 12, 8, 16, 16, 10, 10, 12]
+        for col, h in enumerate(exs_headers, 1):
+            hdr_cell(ws_exs, 1, col, h)
+        set_col_widths(ws_exs, exs_widths)
+
+        row = 2
+        CLR_EXS_ALT = "F0F4FF"
+        for vault in exascale_vaults:
+            if vault.vm_clusters:
+                for cluster in vault.vm_clusters:
+                    alt = CLR_EXS_ALT if (row % 2 == 0) else None
+                    home_count = len(cluster.db_homes)
+                    db_count = sum(len(h.databases) for h in cluster.db_homes)
+                    db_version = cluster.db_homes[0].db_version if cluster.db_homes else "N/A"
+                    vals = [
+                        vault.region,
+                        vault.name, vault.compartment_name or vault.compartment_id, vault.availability_domain,
+                        vault.lifecycle_state, vault.total_storage_gb, vault.free_storage_gb,
+                        cluster.name, cluster.lifecycle_state,
+                        cluster.cpu_core_count, cluster.memory_gb, cluster.node_count,
+                        cluster.gi_version, cluster.system_version,
+                        home_count, db_count, cluster.time_created,
+                    ]
+                    for col, v in enumerate(vals, 1):
+                        if col == 5:
+                            data_cell(ws_exs, row, col, v, fill_hex=alt, bold=True,
+                                      color=_state_color(vault.lifecycle_state))
+                        elif col == 9:
+                            data_cell(ws_exs, row, col, v, fill_hex=alt, bold=True,
+                                      color=_state_color(cluster.lifecycle_state))
+                        else:
+                            data_cell(ws_exs, row, col, v, fill_hex=alt)
+                    row += 1
+            else:
+                # Vault with no clusters
+                alt = CLR_EXS_ALT if (row % 2 == 0) else None
+                vals = [
+                    vault.region,
+                    vault.name, vault.compartment_name or vault.compartment_id, vault.availability_domain,
+                    vault.lifecycle_state, vault.total_storage_gb, vault.free_storage_gb,
+                    "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", 0, 0, vault.time_created,
+                ]
+                for col, v in enumerate(vals, 1):
+                    data_cell(ws_exs, row, col, v, fill_hex=alt)
+                row += 1
+        ws_exs.auto_filter.ref = ws_exs.dimensions
+
+    # ==========================================================================
+    # Sheet 5 — Autonomous DB
+    # ==========================================================================
+    if avm_clusters or adb_serverless:
+        ws_adb = wb.create_sheet("Autonomous DB")
+        setup_sheet(ws_adb)
+        adb_headers = [
+            "Region", "Type", "Compartment", "AVM Cluster", "Container DB",
+            "DB Name", "Display Name", "Workload", "State", "Version",
+            "Compute Model", "CPUs", "Storage (TB)", "Allocated Storage (TB)",
+            "CPU Auto-Scale", "Storage Auto-Scale", "License",
+            "Backup Retention (days)", "Backup Destination",
+            "Subnet", "Private Endpoint", "mTLS", "Access Control",
+            "Maintenance Schedule", "Next Maintenance",
+            "Data Safe", "Encryption", "Created",
+        ]
+        adb_widths = [16, 12, 22, 25, 25, 16, 25, 12, 14, 14, 14, 10, 14, 18,
+                      12, 15, 18, 18, 18, 22, 22, 10, 14, 18, 18, 16, 18, 12]
+        for col, h in enumerate(adb_headers, 1):
+            hdr_cell(ws_adb, 1, col, h)
+        set_col_widths(ws_adb, adb_widths)
+
+        STATE_COL = 9
+
+        def _adb_row(db, type_label, avm_name="N/A", container_name="N/A"):
+            cpu_val = db.compute_count if (db.compute_model or "").upper() == "ECPU" else db.cpu_core_count
+            return [
+                db.region,
+                type_label, db.compartment_name or db.compartment_id,
+                avm_name, container_name,
+                db.db_name, db.name, db.db_workload, db.lifecycle_state,
+                db.db_version, db.compute_model,
+                cpu_val, db.data_storage_size_in_tbs, db.allocated_storage_tbs,
+                str(db.is_auto_scaling_enabled), str(db.is_auto_scaling_for_storage_enabled),
+                db.license_model,
+                db.backup_retention_days, db.backup_destination,
+                db.subnet_name, db.private_endpoint,
+                str(db.is_mtls_connection_required), str(db.is_access_control_enabled),
+                db.maintenance_schedule_type, db.time_maintenance_begin,
+                db.data_safe_status, db.encryption_type, db.time_created,
+            ]
+
+        row = 2
+        CLR_ADB_ALT = "FFF7ED"
+        CLR_ADB_SRV = "F0FDF4"
+
+        for avm in avm_clusters:
+            for container in avm.containers:
+                for db in container.databases:
+                    alt = CLR_ADB_ALT if (row % 2 == 0) else None
+                    state = db.lifecycle_state
+                    vals = _adb_row(db, "Dedicated", avm.name, container.name)
+                    for col, v in enumerate(vals, 1):
+                        if col == STATE_COL:
+                            data_cell(ws_adb, row, col, v, fill_hex=alt, bold=True,
+                                      color=_state_color(state))
+                        else:
+                            data_cell(ws_adb, row, col, v, fill_hex=alt)
+                    row += 1
+
+        for db in adb_serverless:
+            alt = CLR_ADB_SRV if (row % 2 == 0) else None
+            state = db.lifecycle_state
+            vals = _adb_row(db, "Serverless")
+            for col, v in enumerate(vals, 1):
+                if col == STATE_COL:
+                    data_cell(ws_adb, row, col, v, fill_hex=alt, bold=True,
+                              color=_state_color(state))
+                else:
+                    data_cell(ws_adb, row, col, v, fill_hex=alt)
+            row += 1
+
+        ws_adb.auto_filter.ref = ws_adb.dimensions
+
+    # ==========================================================================
+    # Sheet 6 — Base Database
+    # ==========================================================================
+    if base_systems:
+        ws_bdb = wb.create_sheet("Base Database")
+        setup_sheet(ws_bdb)
+        bdb_headers = [
+            "Region", "System Name", "Compartment", "Shape", "Availability Domain", "System State",
+            "CPU Cores", "Memory (GB)", "Nodes", "Edition", "License",
+            "Data Storage (GB)", "RECO Storage (GB)", "Total Storage (GB)",
+            "Storage Performance", "Time Zone",
+            "Subnet", "SCAN DNS",
+            "Maintenance Preference", "Patching Mode", "Maintenance Schedule",
+            "DB Home", "DB Version", "DB Name", "DB Unique Name", "DB State", "Created",
+        ]
+        bdb_widths = [16, 25, 22, 18, 22, 14, 10, 12, 8, 18, 18, 16, 16, 16, 20, 16, 22, 36, 20, 16, 30, 20, 14, 16, 22, 14, 12]
+        for col, h in enumerate(bdb_headers, 1):
+            hdr_cell(ws_bdb, 1, col, h)
+        set_col_widths(ws_bdb, bdb_widths)
+
+        row = 2
+        CLR_BDB_ALT = "F0FFF4"
+        db_row_idx = 0
+        for system in base_systems:
+            for home in system.db_homes:
+                for db in home.databases:
+                    db_row_idx += 1
+                    alt = CLR_BDB_ALT if (db_row_idx % 2 == 0) else None
+                    state = db.lifecycle_state
+                    try:
+                        total_gb = str(int(float(system.data_storage_size_in_gbs)) +
+                                       int(float(system.reco_storage_size_in_gbs)))
+                    except (ValueError, TypeError):
+                        total_gb = "N/A"
+                    vals = [
+                        system.region,
+                        system.name, system.compartment_name or system.compartment_id, system.shape,
+                        system.availability_domain, system.lifecycle_state,
+                        system.cpu_core_count, system.memory_size_in_gbs, system.node_count,
+                        system.database_edition, system.license_model,
+                        system.data_storage_size_in_gbs, system.reco_storage_size_in_gbs, total_gb,
+                        system.storage_volume_performance_mode, system.time_zone,
+                        system.subnet_name, system.scan_dns_name,
+                        system.maintenance_preference, system.maintenance_patching_mode,
+                        system.maintenance_window_schedule,
+                        home.name, home.db_version,
+                        db.name, db.db_unique_name, state, system.time_created,
+                    ]
+                    for col, v in enumerate(vals, 1):
+                        if col == 6:
+                            data_cell(ws_bdb, row, col, v, fill_hex=alt, bold=True,
+                                      color=_state_color(system.lifecycle_state))
+                        elif col == 26:
+                            data_cell(ws_bdb, row, col, v, fill_hex=alt, bold=True,
+                                      color=_state_color(state))
+                        else:
+                            data_cell(ws_bdb, row, col, v, fill_hex=alt)
+                    row += 1
+            if not system.db_homes:
+                # System with no DB homes yet
+                try:
+                    total_gb = str(int(float(system.data_storage_size_in_gbs)) +
+                                   int(float(system.reco_storage_size_in_gbs)))
+                except (ValueError, TypeError):
+                    total_gb = "N/A"
+                alt = CLR_BDB_ALT if (row % 2 == 0) else None
+                vals = [
+                    system.region,
+                    system.name, system.compartment_name or system.compartment_id, system.shape,
+                    system.availability_domain, system.lifecycle_state,
+                    system.cpu_core_count, system.memory_size_in_gbs, system.node_count,
+                    system.database_edition, system.license_model,
+                    system.data_storage_size_in_gbs, system.reco_storage_size_in_gbs, total_gb,
+                    system.storage_volume_performance_mode, system.time_zone,
+                    system.subnet_name, system.scan_dns_name,
+                    system.maintenance_preference, system.maintenance_patching_mode,
+                    system.maintenance_window_schedule,
+                    "N/A", "N/A", "N/A", "N/A", "N/A", system.time_created,
+                ]
+                for col, v in enumerate(vals, 1):
+                    if col == 6:
+                        data_cell(ws_bdb, row, col, v, fill_hex=alt, bold=True,
+                                  color=_state_color(system.lifecycle_state))
+                    else:
+                        data_cell(ws_bdb, row, col, v, fill_hex=alt)
+                row += 1
+        ws_bdb.auto_filter.ref = ws_bdb.dimensions
+
+    # ==========================================================================
+    # Sheet 7 — Base DB Nodes
+    # ==========================================================================
+    if any(s.db_nodes for s in base_systems):
+        ws_nodes = wb.create_sheet("Base DB Nodes")
+        setup_sheet(ws_nodes)
+        node_headers = [
+            "Region", "System Name", "Compartment", "Hostname", "State",
+            "Fault Domain", "CPUs", "Memory (GB)",
+            "IP Address", "Backup IP", "Software Storage (GB)",
+        ]
+        node_widths = [16, 25, 22, 22, 14, 18, 8, 12, 16, 16, 20]
+        for col, h in enumerate(node_headers, 1):
+            hdr_cell(ws_nodes, 1, col, h)
+        set_col_widths(ws_nodes, node_widths)
+
+        row = 2
+        CLR_NODE_ALT = "EFF8FF"
+        node_idx = 0
+        for system in base_systems:
+            for node in system.db_nodes:
+                node_idx += 1
+                alt = CLR_NODE_ALT if (node_idx % 2 == 0) else None
+                state = node.lifecycle_state
+                vals = [
+                    system.region,
+                    system.name, system.compartment_name or system.compartment_id,
+                    node.hostname, state, node.fault_domain,
+                    node.cpu_core_count, node.memory_size_in_gbs,
+                    node.ip_address, node.backup_ip_address,
+                    node.software_storage_gb,
+                ]
+                for col, v in enumerate(vals, 1):
+                    if col == 5:
+                        data_cell(ws_nodes, row, col, v, fill_hex=alt, bold=True,
+                                  color=_state_color(state))
+                    else:
+                        data_cell(ws_nodes, row, col, v, fill_hex=alt)
+                row += 1
+        ws_nodes.auto_filter.ref = ws_nodes.dimensions
+
+    # ==========================================================================
+    # Sheet 8 — Base DB Patches
+    # ==========================================================================
+    has_patch_data = any(
+        s.available_patches or s.patch_history or s.available_upgrades or s.upgrade_history
+        for s in base_systems
+    )
+    if has_patch_data:
+        ws_pat = wb.create_sheet("Base DB Patches")
+        setup_sheet(ws_pat)
+        pat_headers = [
+            "Region", "System Name", "Compartment", "Record Type",
+            "Patch Type / Component", "Version / Description",
+            "Action / Last Action", "Available Actions",
+            "State", "Released / Started", "Ended",
+        ]
+        pat_widths = [16, 25, 22, 20, 22, 40, 22, 22, 14, 20, 20]
+        for col, h in enumerate(pat_headers, 1):
+            hdr_cell(ws_pat, 1, col, h)
+        set_col_widths(ws_pat, pat_widths)
+
+        # Colour bands per record type
+        CLR_AVAIL   = "FFFDE7"   # yellow-ish  — available patches
+        CLR_HISTORY = "FFF3E0"   # orange-ish  — patch history
+        CLR_UPGRADE = "E8F5E9"   # green-ish   — available upgrades
+        CLR_UPG_HIS = "E3F2FD"   # blue-ish    — upgrade history
+        TYPE_COLORS = {
+            "Available Patch": CLR_AVAIL,
+            "Patch History": CLR_HISTORY,
+            "Available Upgrade": CLR_UPGRADE,
+            "Upgrade History": CLR_UPG_HIS,
+        }
+
+        row = 2
+        for system in base_systems:
+            sys_name = system.name
+            comp = system.compartment_name or system.compartment_id
+            sys_region = system.region
+
+            for p in system.available_patches:
+                rec_type = "Available Patch"
+                fill = TYPE_COLORS[rec_type]
+                vals = [
+                    sys_region, sys_name, comp, rec_type,
+                    p.patch_type, f"{p.version} — {p.description}",
+                    p.last_action, p.available_actions,
+                    "N/A", p.time_released, "N/A",
+                ]
+                for col, v in enumerate(vals, 1):
+                    data_cell(ws_pat, row, col, v, fill_hex=fill)
+                row += 1
+
+            for p in system.patch_history:
+                rec_type = "Patch History"
+                fill = TYPE_COLORS[rec_type]
+                vals = [
+                    sys_region, sys_name, comp, rec_type,
+                    p.patch_type, p.description,
+                    p.action, "N/A",
+                    p.lifecycle_state, p.time_started, p.time_ended,
+                ]
+                for col, v in enumerate(vals, 1):
+                    if col == 9:
+                        data_cell(ws_pat, row, col, v, fill_hex=fill, bold=True,
+                                  color=_state_color(p.lifecycle_state))
+                    else:
+                        data_cell(ws_pat, row, col, v, fill_hex=fill)
+                row += 1
+
+            for u in system.available_upgrades:
+                rec_type = "Available Upgrade"
+                fill = TYPE_COLORS[rec_type]
+                vals = [
+                    sys_region, sys_name, comp, rec_type,
+                    u.component,
+                    f"OS: {u.os_version}  GI: {u.gi_version}",
+                    "N/A", "N/A",
+                    "Available", "N/A", "N/A",
+                ]
+                for col, v in enumerate(vals, 1):
+                    data_cell(ws_pat, row, col, v, fill_hex=fill)
+                row += 1
+
+            for u in system.upgrade_history:
+                rec_type = "Upgrade History"
+                fill = TYPE_COLORS[rec_type]
+                vals = [
+                    sys_region, sys_name, comp, rec_type,
+                    "N/A", "N/A",
+                    u.action, "N/A",
+                    u.lifecycle_state, u.time_started, u.time_ended,
+                ]
+                for col, v in enumerate(vals, 1):
+                    if col == 9:
+                        data_cell(ws_pat, row, col, v, fill_hex=fill, bold=True,
+                                  color=_state_color(u.lifecycle_state))
+                    else:
+                        data_cell(ws_pat, row, col, v, fill_hex=fill)
+                row += 1
+
+        ws_pat.auto_filter.ref = ws_pat.dimensions
+
+    wb.save(output_file)
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+@click.command(context_settings={"help_option_names": ["-h", "--help"]})
+@click.option("--ocid", default=None, help="Scan a single Exadata Infrastructure by OCID.")
+@click.option("--compartment", default=None, help="Scan all infras under this compartment subtree.")
+@click.option("--tenancy", is_flag=True, default=False, help="Scan entire tenancy (default if no --ocid/--compartment).")
+@click.option("--format", "fmt", type=click.Choice(["text", "html", "csv", "json", "xlsx"], case_sensitive=False),
+              default="text", help="Output format (default: text).")
+@click.option("--output", "output_file", default=None, type=click.Path(), help="Write output to file.")
+@click.option("--nodbinfo", is_flag=True, default=False, help="Skip DB Home/Database/PDB collection.")
+@click.option("--profile", default="DEFAULT", help="OCI config profile name.")
+@click.option("--auth", type=click.Choice(["config", "instance_principal", "resource_principal"], case_sensitive=False),
+              default="config", help="OCI authentication method.")
+@click.option("--quiet", is_flag=True, default=False, help="Suppress informational messages.")
+@click.option("--debug", is_flag=True, default=False, help="Enable debug output.")
+@click.option("--type", "db_type",
+              type=click.Choice(["all", "exadata", "exascale", "adb", "basedb"], case_sensitive=False),
+              default="all", show_default=True,
+              help="Limit collection to one database service type (default: all types).")
+@click.option("--region", "region_filter", default=None,
+              help="Limit scan to a specific OCI region name (default: all subscribed regions).")
+def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, quiet, debug, db_type, region_filter):
+    """Oracle Database Cloud Report — multi-service OCI database scanner.
+
+    \b
+    Examples:
+      # Scan all DB types in entire tenancy, output HTML
+      python ora-dbxchecker.py --tenancy --format html
+
+      # Exadata only (backwards compatible)
+      python ora-dbxchecker.py --tenancy --type exadata --format xlsx
+
+      # Single Exadata infrastructure by OCID
+      python ora-dbxchecker.py --ocid ocid1.cloudexadatainfrastructure.oc1...
+
+      # Scan all infras in a compartment tree
+      python ora-dbxchecker.py --compartment ocid1.compartment.oc1...
+
+      # Autonomous DB only
+      python ora-dbxchecker.py --tenancy --type adb --format xlsx
+
+      # Skip database details (faster)
+      python ora-dbxchecker.py --tenancy --type exadata --nodbinfo
+    """
+    # Configure logging
+    level = logging.DEBUG if debug else (logging.WARNING if quiet else logging.INFO)
+    logging.basicConfig(level=level, format="%(levelname)s: %(message)s", stream=sys.stderr)
+
+    # Rich console on stderr for progress/status messages
+    err_console = Console(stderr=True, theme=THEME, quiet=quiet)
+
+    # Build OCI clients
+    try:
+        oci_config, oci_signer, db_client, net_client, id_client, dns_client, tmc_client = build_oci_clients(profile, auth)
+    except Exception as e:
+        err_console.print(f"[bold red]Error:[/bold red] Failed to initialize OCI clients: {e}")
+        sys.exit(1)
+
+    tenancy_id = oci_config.get("tenancy")
+
+    # Discover which regions to scan
+    try:
+        subs = id_client.list_region_subscriptions(tenancy_id).data
+        all_regions = [s.region_name for s in subs]
+    except oci.exceptions.ServiceError:
+        all_regions = [oci_config.get("region", "")]
+    if region_filter:
+        all_regions = [region_filter]
+
+    infras: list = []
+    exascale_vaults: list = []
+    avm_clusters: list = []
+    adb_serverless: list = []
+    base_systems: list = []
+
+    if ocid:
+        # Single Exadata infrastructure mode — use current region clients
+        err_console.print(f"Fetching infrastructure [bold]{ocid}[/bold]…")
+        try:
+            resp = db_client.get_cloud_exadata_infrastructure(ocid)
+            comp_id = resp.data.compartment_id
+            collector = ExadataCollector(db_client, net_client, id_client,
+                                         dns_client=dns_client, tmc_client=tmc_client,
+                                         skip_db_info=nodbinfo)
+            infra = collector.collect_infrastructure(ocid, comp_id,
+                                                     region=oci_config.get("region", "N/A"))
+            infras.append(infra)
+        except oci.exceptions.ServiceError as e:
+            err_console.print(f"[bold red]Error:[/bold red] {e.message}")
+            sys.exit(1)
+    else:
+        # Compartments are global; discover once using home-region identity client
+        if compartment and not compartment.startswith("ocid1."):
+            # Resolve name → OCID by searching the whole tenancy
+            if not tenancy_id:
+                err_console.print("[bold red]Error:[/bold red] Cannot determine tenancy OCID for name lookup.")
+                sys.exit(1)
+            with err_console.status(f"[bold cyan]Resolving compartment name '{compartment}'…", spinner="dots"):
+                try:
+                    all_comps = list_call_get_all_results(
+                        id_client.list_compartments,
+                        compartment_id=tenancy_id,
+                        compartment_id_in_subtree=True,
+                        access_level="ACCESSIBLE",
+                        lifecycle_state="ACTIVE",
+                    ).data
+                except oci.exceptions.ServiceError as e:
+                    err_console.print(f"[bold red]Error resolving compartment name:[/bold red] {e.message}")
+                    sys.exit(1)
+            matches = [c for c in all_comps if c.name.lower() == compartment.lower()]
+            if len(matches) == 0:
+                err_console.print(f"[bold red]Error:[/bold red] No compartment named '{compartment}' found.")
+                sys.exit(1)
+            if len(matches) > 1:
+                err_console.print(
+                    f"[bold red]Error:[/bold red] Ambiguous name '{compartment}' — "
+                    f"{len(matches)} compartments match:"
+                )
+                for m in matches:
+                    err_console.print(f"  {m.id}  ({m.name})")
+                sys.exit(1)
+            compartment = matches[0].id
+            err_console.print(f"  Resolved to [bold]{compartment}[/bold]")
+        if compartment:
+            compartment_ids, comp_name_map = discover_compartments(id_client, compartment, err_console)
+        else:
+            if not tenancy_id:
+                err_console.print("[bold red]Error:[/bold red] Cannot determine tenancy OCID.")
+                sys.exit(1)
+            err_console.print(f"Scanning tenancy [bold]{tenancy_id}[/bold]…")
+            compartment_ids, comp_name_map = discover_compartments(id_client, tenancy_id, err_console)
+
+        regions_label = region_filter or f"{len(all_regions)} region(s)"
+        err_console.print(f"Scanning [bold]{regions_label}[/bold]…")
+
+        for region in all_regions:
+            err_console.print(f"  Region [bold cyan]{region}[/bold cyan]…")
+            r_db, r_net, r_id, r_dns, r_tmc = build_region_clients(oci_config, oci_signer, region)
+            collector = ExadataCollector(r_db, r_net, r_id,
+                                         dns_client=r_dns, tmc_client=r_tmc,
+                                         skip_db_info=nodbinfo)
+
+            if db_type in ("all", "exadata"):
+                infra_refs = discover_infrastructures(r_db, compartment_ids, err_console)
+                infras.extend(_collect_all(collector, infra_refs, err_console,
+                                           region=region))
+
+            if db_type in ("all", "exascale"):
+                exascale_vaults.extend(
+                    collect_exascale(r_db, r_net, compartment_ids, comp_name_map, err_console,
+                                     region=region))
+
+            if db_type in ("all", "adb"):
+                avms, serverless = collect_adb(r_db, r_net, compartment_ids, comp_name_map,
+                                               err_console, region=region)
+                avm_clusters.extend(avms)
+                adb_serverless.extend(serverless)
+
+            if db_type in ("all", "basedb"):
+                base_systems.extend(
+                    collect_base_db(r_db, r_net, compartment_ids, comp_name_map, err_console,
+                                    region=region))
+
+    if not any([infras, exascale_vaults, avm_clusters, adb_serverless, base_systems]):
+        err_console.print("[yellow]No database resources found.[/yellow]")
+        sys.exit(0)
+
+    # Auto-generate output filename for file-based formats when --output is not given
+    fmt_extensions = {"html": ".html", "csv": ".csv", "json": ".json", "xlsx": ".xlsx"}
+    base_prefix = "exadata_report" if db_type == "exadata" else "oracle_db_report"
+    if not output_file and fmt in fmt_extensions:
+        # Derive a safe tenancy/compartment name suffix
+        root_id = compartment if compartment else tenancy_id
+        root_name = ""
+        if root_id and "comp_name_map" in dir():
+            raw = comp_name_map.get(root_id, "")
+            root_name = re.sub(r"[^A-Za-z0-9_-]", "_", raw).strip("_")
+        name_part = f"_{root_name}" if root_name else ""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_file = f"{base_prefix}{name_part}_{timestamp}{fmt_extensions[fmt]}"
+
+    # Validate output path: reject absolute paths and directory traversal sequences
+    if output_file:
+        norm = os.path.normpath(output_file)
+        if os.path.isabs(norm) or norm.startswith(".."):
+            err_console.print(
+                "[bold red]Error:[/bold red] --output path must be a relative path "
+                "within the current directory and must not contain '..'."
+            )
+            sys.exit(1)
+
+    total = (len(infras) + len(exascale_vaults) + len(avm_clusters) +
+             len(adb_serverless) + len(base_systems))
+    err_console.print(f"Collected [bold]{total}[/bold] resource(s). Rendering {fmt} output…")
+
+    # Render
+    if fmt == "text":
+        out_console = Console(theme=THEME) if not output_file else None
+        render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
+                    output_file, out_console or Console(theme=THEME))
+    elif fmt == "html":
+        render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file)
+    elif fmt == "csv":
+        render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file)
+    elif fmt == "json":
+        render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file)
+    elif fmt == "xlsx":
+        render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file)
+
+    if output_file:
+        abs_path = os.path.abspath(output_file)
+        err_console.print(f"[green]Report written to:[/green] {abs_path}")
+    else:
+        err_console.print("[green]Done.[/green]")
+
+
+def _collect_all(collector: ExadataCollector, infra_refs: list[tuple[str, str]],
+                 console: Console, region: str = "N/A") -> list[ExadataInfrastructure]:
+    """Collect full details for a list of (infra_id, compartment_id) pairs."""
+    infras: list[ExadataInfrastructure] = []
+    if not infra_refs:
+        return infras
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Collecting infrastructure details…", total=len(infra_refs))
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            futures = {
+                pool.submit(collector.collect_infrastructure, iid, cid, region): (iid, cid)
+                for iid, cid in infra_refs
+            }
+            for future in as_completed(futures):
+                iid, cid = futures[future]
+                try:
+                    infras.append(future.result())
+                except Exception as exc:
+                    log.warning("Failed to collect infra %s: %s", iid, exc)
+                progress.advance(task)
+
+    return infras
+
+
+if __name__ == "__main__":
+    main()

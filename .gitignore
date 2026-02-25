@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+virtual/
+venv/
+env/
+.venv/
+
+# Generated reports
+*.html
+*.xlsx
+*.csv
+*.json
+*.txt
+!requirements.txt
+
+# OCI config / credentials
+*.pem
+*.key
+oci_config
+config
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.swp
