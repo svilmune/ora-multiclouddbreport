@@ -106,7 +106,7 @@ import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 import click
@@ -284,6 +284,7 @@ class VMCluster:
     db_nodes: list[DBNode] = field(default_factory=list)
     db_homes: list[DBHome] = field(default_factory=list)
     available_updates: list[VMClusterUpdate] = field(default_factory=list)
+    metrics: Optional["ResourceMetrics"] = None
 
 
 @dataclass
@@ -328,6 +329,16 @@ class ExadataInfrastructure:
     last_maintenance: Optional[MaintenanceInfo] = None
     vm_clusters: list[VMCluster] = field(default_factory=list)
     notes: str = ""
+
+
+@dataclass
+class ResourceMetrics:
+    avg_cpu_pct:     Optional[float] = None   # 7-day mean CPU utilisation %
+    max_cpu_pct:     Optional[float] = None   # 7-day peak CPU utilisation %
+    avg_mem_pct:     Optional[float] = None   # 7-day mean memory util % (VM cluster only)
+    max_mem_pct:     Optional[float] = None
+    avg_storage_pct: Optional[float] = None   # 7-day mean storage utilisation %
+    max_storage_gb:  Optional[float] = None   # 7-day peak storage used (GB)
 
 # ---------------------------------------------------------------------------
 # Extended Data Models — Exascale, Autonomous DB, Base Database
@@ -428,6 +439,7 @@ class AutonomousDB:
     # Meta
     time_created: str = "N/A"
     container_id: str = ""
+    metrics: Optional[ResourceMetrics] = None
 
 
 @dataclass
@@ -527,6 +539,7 @@ class BaseDBSystem:
     patch_history: list = field(default_factory=list)
     available_upgrades: list = field(default_factory=list)
     upgrade_history: list = field(default_factory=list)
+    metrics: Optional[ResourceMetrics] = None
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -612,11 +625,12 @@ def build_region_clients(config: dict, signer, region: str):
         oci.identity.IdentityClient(**kwargs),
         oci.dns.DnsClient(**kwargs),
         oci.tenant_manager_control_plane.SubscriptionClient(**kwargs),
+        oci.monitoring.MonitoringClient(**kwargs),
     )
 
 
 def build_oci_clients(profile: str, auth_type: str):
-    """Return (config_dict, signer, db_client, network_client, identity_client, dns_client, tmc_client)."""
+    """Return (config_dict, signer, db_client, network_client, identity_client, dns_client, tmc_client, mon_client)."""
     signer = None
 
     if auth_type == "instance_principal":
@@ -629,10 +643,10 @@ def build_oci_clients(profile: str, auth_type: str):
         config = oci.config.from_file(profile_name=profile)
         oci.config.validate_config(config)
 
-    db_client, net_client, id_client, dns_client, tmc_client = build_region_clients(
+    db_client, net_client, id_client, dns_client, tmc_client, mon_client = build_region_clients(
         config, signer, config.get("region", "")
     )
-    return config, signer, db_client, net_client, id_client, dns_client, tmc_client
+    return config, signer, db_client, net_client, id_client, dns_client, tmc_client, mon_client
 
 # ---------------------------------------------------------------------------
 # Compartment Discovery
@@ -711,14 +725,17 @@ def discover_infrastructures(db_client, compartment_ids: list[str], console: Con
 
 class ExadataCollector:
     def __init__(self, db_client, net_client, identity_client,
-                 dns_client=None, tmc_client=None, skip_db_info: bool = False,
+                 dns_client=None, tmc_client=None, mon_client=None,
+                 skip_db_info: bool = False, include_metrics: bool = False,
                  comp_name_map: dict | None = None):
         self.db = db_client
         self.net = net_client
         self.identity = identity_client
         self.dns = dns_client
         self.tmc = tmc_client
+        self.mon = mon_client
         self.skip_db_info = skip_db_info
+        self.include_metrics = include_metrics
         self._comp_name_map: dict = comp_name_map or {}
         self._subnet_cache: dict[str, SubnetInfo] = {}
         self._zone_name_cache: dict[str, str] = {}
@@ -936,6 +953,13 @@ class ExadataCollector:
 
         # Available updates (OS / GI)
         cluster.available_updates = self._collect_vm_cluster_updates(vm.id)
+
+        # 7-day usage metrics (optional)
+        if self.include_metrics and self.mon:
+            cluster.metrics = collect_metrics(
+                self.mon, compartment_id, vm.id,
+                namespace="oci_database", include_memory=True,
+            )
 
         return cluster
 
@@ -1501,6 +1525,54 @@ def _fmt_num(val) -> str:
     return f"{f:.1f}"
 
 
+def collect_metrics(mon_client, compartment_id: str, resource_id: str,
+                    namespace: str, include_memory: bool = False) -> ResourceMetrics:
+    """Query OCI Monitoring for 7-day CPU / Memory / Storage metrics.
+
+    Returns ResourceMetrics with None fields on any API error or empty response.
+    """
+    end_time   = datetime.utcnow()
+    start_time = end_time - timedelta(days=7)
+    m = ResourceMetrics()
+
+    def _query(ns, mql):
+        try:
+            resp = mon_client.summarize_metrics_data(
+                compartment_id=compartment_id,
+                summarize_metrics_data_details=oci.monitoring.models.SummarizeMetricsDataDetails(
+                    namespace=ns,
+                    query=mql,
+                    start_time=start_time,
+                    end_time=end_time,
+                    resolution="1h",
+                ),
+            )
+            pts = [dp.value for md in resp.data for dp in md.aggregated_datapoints]
+            return pts
+        except oci.exceptions.ServiceError:
+            return []
+
+    cpu_mean_pts = _query(namespace, f'CpuUtilization[1h]{{resourceId="{resource_id}"}}.mean()')
+    cpu_max_pts  = _query(namespace, f'CpuUtilization[1h]{{resourceId="{resource_id}"}}.max()')
+    sto_mean_pts = _query(namespace, f'StorageUtilization[1h]{{resourceId="{resource_id}"}}.mean()')
+    sto_max_pts  = _query(namespace, f'StorageUsed[1h]{{resourceId="{resource_id}"}}.max()')
+
+    if cpu_mean_pts:  m.avg_cpu_pct      = round(sum(cpu_mean_pts) / len(cpu_mean_pts), 1)
+    if cpu_max_pts:   m.max_cpu_pct      = round(max(cpu_max_pts), 1)
+    if sto_mean_pts:  m.avg_storage_pct  = round(sum(sto_mean_pts) / len(sto_mean_pts), 1)
+    if sto_max_pts:   m.max_storage_gb   = round(max(sto_max_pts), 1)
+
+    if include_memory:
+        mem_mean_pts = _query("oracle_oci_database_cluster",
+                              f'MemoryUtilization[1h]{{resourceId="{resource_id}"}}.mean()')
+        mem_max_pts  = _query("oracle_oci_database_cluster",
+                              f'MemoryUtilization[1h]{{resourceId="{resource_id}"}}.max()')
+        if mem_mean_pts: m.avg_mem_pct = round(sum(mem_mean_pts) / len(mem_mean_pts), 1)
+        if mem_max_pts:  m.max_mem_pct = round(max(mem_max_pts), 1)
+
+    return m
+
+
 # ---------------------------------------------------------------------------
 # New Type Collectors — Exascale, ADB, Base Database
 # ---------------------------------------------------------------------------
@@ -1674,7 +1746,8 @@ def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
 
 
 def collect_adb(db_client, network_client, compartment_ids: list,
-                comp_name_map: dict, err_console, region: str = "N/A") -> tuple:
+                comp_name_map: dict, err_console, region: str = "N/A",
+                mon_client=None, include_metrics: bool = False) -> tuple:
     """Collect AVM clusters (dedicated ADB) and serverless Autonomous Databases."""
     avm_clusters: list[CloudAutonomousVmCluster] = []
     adb_serverless: list[AutonomousDB] = []
@@ -1729,10 +1802,16 @@ def collect_adb(db_client, network_client, compartment_ids: list,
                                 autonomous_container_database_id=c.id,
                             )
                             for d in db_resp.data:
-                                container.databases.append(_adb_from_oci(
+                                db_obj = _adb_from_oci(
                                     d, comp_id, comp_name, subnet_cache, network_client,
                                     is_dedicated=True, container_id=c.id,
-                                ))
+                                )
+                                if include_metrics and mon_client:
+                                    db_obj.metrics = collect_metrics(
+                                        mon_client, comp_id, d.id,
+                                        namespace="oci_autonomous_database",
+                                    )
+                                container.databases.append(db_obj)
                         except oci.exceptions.ServiceError as e:
                             log.warning("Failed to list ADBs for container %s: %s",
                                         c.id, e.message)
@@ -1754,10 +1833,16 @@ def collect_adb(db_client, network_client, compartment_ids: list,
             for d in srv_resp.data:
                 if getattr(d, "is_dedicated", False):
                     continue  # dedicated ones already collected above
-                adb_serverless.append(_adb_from_oci(
+                db_obj = _adb_from_oci(
                     d, comp_id, comp_name, subnet_cache, network_client,
                     is_dedicated=False, container_id="", region=region,
-                ))
+                )
+                if include_metrics and mon_client:
+                    db_obj.metrics = collect_metrics(
+                        mon_client, comp_id, d.id,
+                        namespace="oci_autonomous_database",
+                    )
+                adb_serverless.append(db_obj)
         except oci.exceptions.ServiceError as e:
             if e.status not in (401, 403, 404):
                 log.warning("Failed to list serverless ADB in %s: %s", comp_id, e.message)
@@ -1771,7 +1856,8 @@ def collect_adb(db_client, network_client, compartment_ids: list,
 
 
 def collect_base_db(db_client, network_client, compartment_ids: list,
-                    comp_name_map: dict, err_console, region: str = "N/A") -> list:
+                    comp_name_map: dict, err_console, region: str = "N/A",
+                    mon_client=None, include_metrics: bool = False) -> list:
     """Collect Base Database Systems with DB homes and databases."""
     systems: list[BaseDBSystem] = []
     subnet_cache: dict = {}
@@ -1955,6 +2041,13 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                 if e.status not in (401, 403, 404):
                     log.warning("Failed to list upgrade history for %s: %s", s_data.id, e.message)
 
+            # 7-day usage metrics (optional)
+            if include_metrics and mon_client:
+                system.metrics = collect_metrics(
+                    mon_client, comp_id, s_data.id,
+                    namespace="oci_database",
+                )
+
             systems.append(system)
 
     if systems:
@@ -2051,6 +2144,32 @@ def _render_exascale_vault_text(vault: ExascaleStorageVault, console: Console):
             console.print(Panel(tree, border_style="green"))
 
 
+def _render_metrics_text_panel(m: ResourceMetrics, console: Console,
+                                include_memory: bool = False):
+    """Render a 7-day usage metrics panel in magenta."""
+    tbl = Table(show_header=False, box=None, padding=(0, 2))
+    tbl.add_column("Label", style="info.label", no_wrap=True)
+    tbl.add_column("Value")
+
+    def _pct(avg, peak):
+        parts = []
+        if avg is not None:
+            parts.append(f"avg: {avg}%")
+        if peak is not None:
+            parts.append(f"peak: {peak}%")
+        return "  ".join(parts) if parts else "N/A"
+
+    tbl.add_row("CPU Utilisation", _pct(m.avg_cpu_pct, m.max_cpu_pct))
+    if include_memory:
+        tbl.add_row("Memory Util.", _pct(m.avg_mem_pct, m.max_mem_pct))
+    tbl.add_row("Storage Util.", _pct(m.avg_storage_pct, None))
+    if m.max_storage_gb is not None:
+        tbl.add_row("Storage Used", f"peak: {m.max_storage_gb} GB")
+
+    console.print(Panel(tbl, title="[bold]7-Day Usage Metrics[/bold]",
+                        border_style="magenta"))
+
+
 def _adb_text_panel(db: "AutonomousDB") -> Table:
     """Build a Rich table of ADB details (used by both dedicated and serverless)."""
     tbl = Table(show_header=False, box=None, padding=(0, 2))
@@ -2123,12 +2242,16 @@ def _render_adb_text(avm_clusters: list, adb_serverless: list, console: Console)
                 console.print(Panel(_adb_text_panel(db),
                                     title=f"[bold]ADB: {db.name}[/bold]",
                                     border_style="green"))
+                if db.metrics is not None:
+                    _render_metrics_text_panel(db.metrics, console)
 
     # Serverless ADB — per-record panels
     for db in adb_serverless:
         console.print(Panel(_adb_text_panel(db),
                             title=f"[bold blue]ADB-S: {db.name}[/bold blue]",
                             border_style="blue"))
+        if db.metrics is not None:
+            _render_metrics_text_panel(db.metrics, console)
 
 
 def _render_base_db_text(system: BaseDBSystem, console: Console):
@@ -2163,6 +2286,10 @@ def _render_base_db_text(system: BaseDBSystem, console: Console):
     tbl.add_row("Created", f"[dim]{system.time_created}[/dim]")
     console.print(Panel(tbl, title=f"[bold blue]DB System: {system.name}[/bold blue]",
                         border_style="blue"))
+
+    # 7-day metrics panel (optional)
+    if system.metrics is not None:
+        _render_metrics_text_panel(system.metrics, console)
 
     # DB Nodes table
     if system.db_nodes:
@@ -2407,6 +2534,10 @@ def _render_vm_cluster_text(vm: VMCluster, console: Console):
         tbl.add_row("Available Updates", Text("Up to date", style="bold green"))
 
     console.print(Panel(tbl, title=f"[bold]VM Cluster: {vm.name}[/bold]", border_style="cyan"))
+
+    # 7-day metrics panel (optional)
+    if vm.metrics is not None:
+        _render_metrics_text_panel(vm.metrics, console, include_memory=True)
 
     # DB Node Details table
     if vm.db_nodes:
@@ -2677,6 +2808,8 @@ def _render_adb_card_html(db: "AutonomousDB", buf: io.StringIO, indent: str = " 
     buf.write(_html_row("Created", db.time_created, indent=indent + "  "))
     buf.write(f'{indent}  </table>\n')
     _html_conn_details(db.connection_strings, buf, indent + "  ")
+    if db.metrics is not None:
+        _render_metrics_html(db.metrics, buf, indent=indent + "  ")
     buf.write(f'{indent}</div>\n')
 
 
@@ -2765,6 +2898,10 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
             buf.write(_html_row("Maintenance Schedule", system.maintenance_window_schedule))
         buf.write(_html_row("Created", system.time_created))
         buf.write('      </table>\n')
+
+        # 7-day metrics section (optional)
+        if system.metrics is not None:
+            _render_metrics_html(system.metrics, buf, indent="      ")
 
         # DB Nodes
         if system.db_nodes:
@@ -3012,6 +3149,34 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
         print(content)
 
 
+def _render_metrics_html(m: ResourceMetrics, buf: io.StringIO,
+                         indent: str = "    ", include_memory: bool = False):
+    """Write a metrics section div for HTML output."""
+    def _pct(avg, peak):
+        parts = []
+        if avg is not None:
+            parts.append(f"avg {avg}%")
+        if peak is not None:
+            parts.append(f"peak {peak}%")
+        return " / ".join(parts) if parts else "N/A"
+
+    buf.write(f'{indent}<div class="metrics-section">\n')
+    buf.write(f'{indent}  <h3>7-Day Usage Metrics</h3>\n')
+    buf.write(f'{indent}  <table>\n')
+    buf.write(f'{indent}    <tr><td class="label">CPU Utilisation</td>'
+              f'<td>{html.escape(_pct(m.avg_cpu_pct, m.max_cpu_pct))}</td></tr>\n')
+    if include_memory:
+        buf.write(f'{indent}    <tr><td class="label">Memory Util.</td>'
+                  f'<td>{html.escape(_pct(m.avg_mem_pct, m.max_mem_pct))}</td></tr>\n')
+    buf.write(f'{indent}    <tr><td class="label">Storage Util.</td>'
+              f'<td>{html.escape(_pct(m.avg_storage_pct, None))}</td></tr>\n')
+    if m.max_storage_gb is not None:
+        buf.write(f'{indent}    <tr><td class="label">Storage Used</td>'
+                  f'<td>peak {html.escape(str(m.max_storage_gb))} GB</td></tr>\n')
+    buf.write(f'{indent}  </table>\n')
+    buf.write(f'{indent}</div>\n')
+
+
 def _html_row(label: str, value: str, css_class: str = "", indent: str = "          ") -> str:
     esc_label = html.escape(label)
     esc_value = html.escape(str(value))
@@ -3168,6 +3333,10 @@ def _render_vm_cluster_html(vm: VMCluster, buf: io.StringIO):
                   f'<td class="state-available">Up to date</td></tr>\n')
 
     buf.write('    </table>\n')
+
+    # 7-day metrics section (optional)
+    if vm.metrics is not None:
+        _render_metrics_html(vm.metrics, buf, indent="    ", include_memory=True)
 
     # DB Nodes
     buf.write('    <div class="sub-section">\n')
@@ -3340,6 +3509,8 @@ def _emit_html_header(buf: io.StringIO):
   .node-v { font-size: .88em; color: #1e293b; word-break: break-all; }
   .region-section { border-left: 4px solid #6366f1; padding-left: 16px; margin: 30px 0; }
   .region-heading { color: #4338ca; border-bottom: 2px solid #6366f1; padding-bottom: 6px; margin: 0 0 16px 0; font-size: 1.4em; }
+  .metrics-section { background: #faf5ff; border: 1px solid #d8b4fe; border-radius: 6px; padding: 12px 16px; margin: 10px 0; }
+  .metrics-section h3 { color: #6b21a8; margin: 0 0 8px 0; font-size: 1em; }
 </style>
 <script>
 function copyConn(btn) {
@@ -4168,6 +4339,82 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
 
         ws_pat.auto_filter.ref = ws_pat.dimensions
 
+    # ==========================================================================
+    # Sheet 9 — Metrics (only created when --include-metrics was used)
+    # ==========================================================================
+    CLR_METRICS_ALT = "FAF5FF"
+    CLR_METRICS_HDR = "6D28D9"
+
+    metrics_rows = []
+    for infra in infras:
+        for vm in infra.vm_clusters:
+            if vm.metrics is not None:
+                m = vm.metrics
+                metrics_rows.append([
+                    infra.region, "VM Cluster", vm.name,
+                    infra.compartment_name or infra.compartment_id,
+                    m.avg_cpu_pct, m.max_cpu_pct,
+                    m.avg_mem_pct, m.max_mem_pct,
+                    m.avg_storage_pct, m.max_storage_gb,
+                ])
+    for avm in avm_clusters:
+        for container in avm.containers:
+            for db in container.databases:
+                if db.metrics is not None:
+                    m = db.metrics
+                    metrics_rows.append([
+                        db.region, "ADB (Dedicated)", db.name,
+                        db.compartment_name or db.compartment_id,
+                        m.avg_cpu_pct, m.max_cpu_pct,
+                        None, None,
+                        m.avg_storage_pct, m.max_storage_gb,
+                    ])
+    for db in adb_serverless:
+        if db.metrics is not None:
+            m = db.metrics
+            metrics_rows.append([
+                db.region, "ADB-S", db.name,
+                db.compartment_name or db.compartment_id,
+                m.avg_cpu_pct, m.max_cpu_pct,
+                None, None,
+                m.avg_storage_pct, m.max_storage_gb,
+            ])
+    for system in base_systems:
+        if system.metrics is not None:
+            m = system.metrics
+            metrics_rows.append([
+                system.region, "Base DB System", system.name,
+                system.compartment_name or system.compartment_id,
+                m.avg_cpu_pct, m.max_cpu_pct,
+                None, None,
+                m.avg_storage_pct, m.max_storage_gb,
+            ])
+
+    if metrics_rows:
+        ws_met = wb.create_sheet("Metrics")
+        setup_sheet(ws_met)
+        met_headers = [
+            "Region", "Resource Type", "Resource Name", "Compartment",
+            "Avg CPU %", "Peak CPU %",
+            "Avg Mem %", "Peak Mem %",
+            "Avg Storage %", "Peak Storage GB",
+        ]
+        met_widths = [16, 16, 30, 22, 12, 12, 12, 12, 14, 16]
+        for col, h in enumerate(met_headers, 1):
+            c = ws_met.cell(row=1, column=col, value=h)
+            c.fill = PatternFill(fill_type="solid", fgColor=CLR_METRICS_HDR)
+            c.font = Font(bold=True, color="FFFFFF")
+            c.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
+        set_col_widths(ws_met, met_widths)
+        ws_met.row_dimensions[1].height = 30
+        ws_met.freeze_panes = "A2"
+
+        for i, row_vals in enumerate(metrics_rows, 2):
+            alt = CLR_METRICS_ALT if (i % 2 == 0) else None
+            for col, v in enumerate(row_vals, 1):
+                data_cell(ws_met, i, col, v, fill_hex=alt)
+        ws_met.auto_filter.ref = ws_met.dimensions
+
     wb.save(output_file)
 
 # ---------------------------------------------------------------------------
@@ -4193,7 +4440,9 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
               help="Limit collection to one database service type (default: all types).")
 @click.option("--region", "region_filter", default=None,
               help="Limit scan to a specific OCI region name (default: all subscribed regions).")
-def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, quiet, debug, db_type, region_filter):
+@click.option("--include-metrics", "include_metrics", is_flag=True, default=False,
+              help="Fetch 7-day CPU/Memory/Storage usage metrics (slower; requires Monitoring read access).")
+def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, quiet, debug, db_type, region_filter, include_metrics):
     """Oracle Database Cloud Report — multi-service OCI database scanner.
 
     \b
@@ -4225,7 +4474,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
 
     # Build OCI clients
     try:
-        oci_config, oci_signer, db_client, net_client, id_client, dns_client, tmc_client = build_oci_clients(profile, auth)
+        oci_config, oci_signer, db_client, net_client, id_client, dns_client, tmc_client, mon_client = build_oci_clients(profile, auth)
     except Exception as e:
         err_console.print(f"[bold red]Error:[/bold red] Failed to initialize OCI clients: {e}")
         sys.exit(1)
@@ -4255,7 +4504,8 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             comp_id = resp.data.compartment_id
             collector = ExadataCollector(db_client, net_client, id_client,
                                          dns_client=dns_client, tmc_client=tmc_client,
-                                         skip_db_info=nodbinfo)
+                                         mon_client=mon_client, skip_db_info=nodbinfo,
+                                         include_metrics=include_metrics)
             infra = collector.collect_infrastructure(ocid, comp_id,
                                                      region=oci_config.get("region", "N/A"))
             infras.append(infra)
@@ -4309,10 +4559,10 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
 
         for region in all_regions:
             err_console.print(f"  Region [bold cyan]{region}[/bold cyan]…")
-            r_db, r_net, r_id, r_dns, r_tmc = build_region_clients(oci_config, oci_signer, region)
+            r_db, r_net, r_id, r_dns, r_tmc, r_mon = build_region_clients(oci_config, oci_signer, region)
             collector = ExadataCollector(r_db, r_net, r_id,
-                                         dns_client=r_dns, tmc_client=r_tmc,
-                                         skip_db_info=nodbinfo,
+                                         dns_client=r_dns, tmc_client=r_tmc, mon_client=r_mon,
+                                         skip_db_info=nodbinfo, include_metrics=include_metrics,
                                          comp_name_map=comp_name_map)
 
             if db_type in ("all", "exadata"):
@@ -4327,14 +4577,16 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
 
             if db_type in ("all", "adb"):
                 avms, serverless = collect_adb(r_db, r_net, compartment_ids, comp_name_map,
-                                               err_console, region=region)
+                                               err_console, region=region,
+                                               mon_client=r_mon, include_metrics=include_metrics)
                 avm_clusters.extend(avms)
                 adb_serverless.extend(serverless)
 
             if db_type in ("all", "basedb"):
                 base_systems.extend(
                     collect_base_db(r_db, r_net, compartment_ids, comp_name_map, err_console,
-                                    region=region))
+                                    region=region,
+                                    mon_client=r_mon, include_metrics=include_metrics))
 
     if not any([infras, exascale_vaults, avm_clusters, adb_serverless, base_systems]):
         err_console.print("[yellow]No database resources found.[/yellow]")
