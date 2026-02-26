@@ -1479,7 +1479,10 @@ def _collect_db_homes_for(db_client, compartment_id: str,
     try:
         resp = list_call_get_all_results(db_client.list_db_homes, **kwargs)
     except oci.exceptions.ServiceError as e:
-        log.warning("Failed to list DB homes: %s", e.message)
+        if e.status not in (400, 401, 403, 404):
+            log.warning("Failed to list DB homes: %s", e.message)
+        else:
+            log.debug("Skipping DB homes (unsupported for this resource/shape): %s", e.message)
         return homes
     for h in resp.data:
         home = DBHome(name=_s(h.display_name), db_version=_s(h.db_version))
@@ -2013,7 +2016,7 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         software_storage_gb=_s(getattr(n, "software_storage_size_in_gb", None)),
                     ))
             except oci.exceptions.ServiceError as e:
-                if e.status not in (401, 403, 404):
+                if e.status not in (400, 401, 403, 404):
                     log.warning("Failed to list DB nodes for %s: %s", s_data.id, e.message)
 
             # Available patches (OS/GI/DB)
@@ -2033,7 +2036,7 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         time_released=_format_date(getattr(p, "time_released", None)),
                     ))
             except oci.exceptions.ServiceError as e:
-                if e.status not in (401, 403, 404):
+                if e.status not in (400, 401, 403, 404):
                     log.warning("Failed to list patches for %s: %s", s_data.id, e.message)
 
             # Patch history
@@ -2053,7 +2056,7 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         time_ended=_format_date(getattr(h, "time_ended", None)),
                     ))
             except oci.exceptions.ServiceError as e:
-                if e.status not in (401, 403, 404):
+                if e.status not in (400, 401, 403, 404):
                     log.warning("Failed to list patch history for %s: %s", s_data.id, e.message)
 
             # Available OS/GI upgrades
@@ -2069,7 +2072,7 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         gi_version=_s(getattr(u, "gi_version", None)),
                     ))
             except oci.exceptions.ServiceError as e:
-                if e.status not in (401, 403, 404):
+                if e.status not in (400, 401, 403, 404):
                     log.warning("Failed to list upgrades for %s: %s", s_data.id, e.message)
 
             # Upgrade history
@@ -2086,7 +2089,7 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         time_ended=_format_date(getattr(uh, "time_ended", None)),
                     ))
             except oci.exceptions.ServiceError as e:
-                if e.status not in (401, 403, 404):
+                if e.status not in (400, 401, 403, 404):
                     log.warning("Failed to list upgrade history for %s: %s", s_data.id, e.message)
 
             # 7-day usage metrics (optional)
