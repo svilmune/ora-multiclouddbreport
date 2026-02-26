@@ -1550,7 +1550,7 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
 
     Returns ResourceMetrics with None fields on any API error or empty response.
     """
-    end_time   = datetime.utcnow()
+    end_time   = datetime.now(datetime.UTC)
     start_time = end_time - timedelta(days=7)
     m = ResourceMetrics()
 
