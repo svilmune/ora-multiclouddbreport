@@ -126,7 +126,7 @@ import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import click
@@ -1561,7 +1561,7 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
 
     Returns ResourceMetrics with None fields on any API error or empty response.
     """
-    end_time   = datetime.now(datetime.UTC)
+    end_time   = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
     m = ResourceMetrics()
 
