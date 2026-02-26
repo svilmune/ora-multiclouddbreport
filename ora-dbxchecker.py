@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-ora-dbxchecker.py — Exadata Cloud Deployment Report
-=====================================================
+ora-dbxchecker.py — Oracle Multi-Cloud DB Report
+=================================================
 
-Queries OCI for Exadata Cloud Infrastructure details including VM Clusters,
-DB Nodes, DB Homes, Databases, and Pluggable Databases.
+Queries OCI for database infrastructure details across Exadata Cloud Service,
+Exascale, Autonomous Database (dedicated + serverless), and Base Database.
 
 Collected data per resource
 ---------------------------
@@ -18,6 +18,14 @@ Collected data per resource
                    encryption key management, backup config, connection strings
   PDB              open mode, per-node open modes (RAC), restricted flag,
                    encryption, connection strings
+  Autonomous DB    compute model (OCPU/ECPU), auto-scaling, backup, Data Safe,
+                   private endpoint, connection strings
+  Base DB System   shape, edition, patches, upgrades, DB node inventory
+
+Optional (--include-metrics)
+  VM Cluster       7-day avg/peak CPU, memory (if DB Mgmt enabled), storage
+  Autonomous DB    7-day avg/peak CPU, storage utilisation
+  Base DB System   7-day avg/peak CPU, storage utilisation
 
 Requirements
 ------------
@@ -51,6 +59,11 @@ Authentication
     Allow group <group> to inspect network-security-groups in tenancy
     Allow group <group> to inspect dns-zones in tenancy
     Allow group <group> to inspect subscriptions in tenancy
+    Allow group <group> to inspect autonomous-databases in tenancy
+    Allow group <group> to inspect db-systems in tenancy
+
+  Additional permission for --include-metrics:
+    Allow group <group> to read metrics in tenancy
 
 Usage
 -----
@@ -63,11 +76,14 @@ Usage
   # Full tenancy scan (default when no scope given)
   python3 ora-dbxchecker.py --tenancy
 
-  # Output formats  (default: text to stdout; html/csv/json/xlsx auto-name file)
+  # Output formats  (default: text to stdout; html/xlsx auto-name file)
   python3 ora-dbxchecker.py --tenancy --format html
   python3 ora-dbxchecker.py --tenancy --format csv  --output report.csv
   python3 ora-dbxchecker.py --tenancy --format json --output report.json
   python3 ora-dbxchecker.py --tenancy --format xlsx --output report.xlsx
+
+  # Include 7-day usage metrics (CPU/Memory/Storage) — slower
+  python3 ora-dbxchecker.py --tenancy --include-metrics --format html
 
   # Skip DB Home / Database / PDB collection (faster)
   python3 ora-dbxchecker.py --tenancy --nodbinfo
@@ -77,21 +93,24 @@ Usage
 
 Options
 -------
-  --ocid TEXT          Single Exadata Infrastructure OCID
-  --compartment TEXT   Scan compartment subtree
-  --tenancy            Scan entire tenancy
-  --format             text | html | csv | json | xlsx  (default: text)
-  --output PATH        Write output to file (auto-named when omitted for
-                       html/csv/json)
-  --nodbinfo           Skip DB/PDB collection
-  --profile TEXT       OCI config profile name  (default: DEFAULT)
-  --auth TEXT          config | instance_principal | resource_principal
-  --quiet              Suppress progress output
-  --debug              Enable debug logging
-  -h, --help           Show Click help
+  --ocid TEXT             Single Exadata Infrastructure OCID
+  --compartment TEXT      Scan compartment subtree (OCID or name)
+  --tenancy               Scan entire tenancy
+  --type TEXT             all | exadata | exascale | adb | basedb  (default: all)
+  --region TEXT           Limit to one OCI region name
+  --format TEXT           text | html | csv | json | xlsx  (default: text)
+  --output PATH           Write output to file (auto-named for html/xlsx)
+  --nodbinfo              Skip DB/PDB collection
+  --include-metrics       Fetch 7-day CPU/Memory/Storage metrics (requires
+                          Monitoring read access; adds latency per resource)
+  --profile TEXT          OCI config profile name  (default: DEFAULT)
+  --auth TEXT             config | instance_principal | resource_principal
+  --quiet                 Suppress progress output
+  --debug                 Enable debug logging
+  -h, --help              Show Click help
 
 Author:  Simo Vilmunen
-Version: 2.1
+Version: 2.2
 """
 
 from __future__ import annotations
@@ -4449,6 +4468,9 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
     Examples:
       # Scan all DB types in entire tenancy, output HTML
       python ora-dbxchecker.py --tenancy --format html
+
+      # Include 7-day CPU/Memory/Storage usage metrics
+      python ora-dbxchecker.py --tenancy --include-metrics --format html
 
       # Exadata only (backwards compatible)
       python ora-dbxchecker.py --tenancy --type exadata --format xlsx

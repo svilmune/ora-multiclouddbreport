@@ -22,6 +22,7 @@ Supports tenancy-wide discovery, compartment subtree scans (by OCID or name), or
 - **DB Node inventory** — hostname, IPs, fault domain, per-node CPU/memory/storage
 - **Data Guard tracking** — role, protection mode, transport type, apply lag
 - **Database & PDB details** — lifecycle state, character set, encryption type, backup config, connection strings
+- **7-day usage metrics** *(optional, `--include-metrics`)* — avg/peak CPU, memory, and storage utilisation for VM Clusters, ADB, and Base DB Systems via OCI Monitoring; adds a Metrics sheet in XLSX and highlighted panels in text/HTML
 - **Multi-format output** — text (ANSI/Rich), self-contained HTML, CSV, JSON, Excel workbook (XLSX)
 - **Auto-named output files** — non-text formats auto-generate filenames when `--output` is omitted
 - **Parallel collection** — threaded API calls (8 workers) with progress display
@@ -56,6 +57,16 @@ The authenticated principal needs read access to:
 - `db-systems` — Base Database systems
 - `subscriptions`, `dns-zones` — region discovery and networking
 
+**Additional permission required for `--include-metrics`:**
+
+- `metrics` (read) — OCI Monitoring data for CPU, memory, and storage utilisation
+
+```
+Allow group <group> to read metrics in tenancy
+```
+
+Memory metrics for VM Clusters (`MemoryUtilization`) require Oracle Database Management to be enabled on the cluster. If not available the field is shown as N/A with no error.
+
 ## Usage
 
 ```
@@ -82,6 +93,7 @@ python ora-dbxchecker.py [OPTIONS]
 | `--format [text\|html\|csv\|json\|xlsx]` | Output format (default: `text`) |
 | `--output PATH` | Write output to file; relative paths only. Auto-generated for html/csv/json/xlsx if omitted |
 | `--nodbinfo` | Skip DB Home, Database, and PDB collection |
+| `--include-metrics` | Fetch 7-day avg/peak CPU, Memory, and Storage metrics from OCI Monitoring. Adds a Metrics sheet to XLSX and highlighted panels to text/HTML output. Requires `read metrics` IAM permission. Slower — one API call per metric per resource. |
 | `--profile TEXT` | OCI config profile name (default: `DEFAULT`) |
 | `--auth [config\|instance_principal\|resource_principal]` | Authentication method (default: `config`) |
 | `--quiet` | Suppress progress and status messages |
@@ -108,6 +120,12 @@ python ora-dbxchecker.py --tenancy --type adb --format json
 
 # Base Database systems in a specific region only
 python ora-dbxchecker.py --tenancy --type basedb --region eu-frankfurt-1
+
+# Include 7-day CPU/Memory/Storage usage metrics, HTML report
+python ora-dbxchecker.py --tenancy --include-metrics --format html
+
+# Metrics for Exadata VM Clusters only, Excel output
+python ora-dbxchecker.py --tenancy --type exadata --include-metrics --format xlsx
 
 # Exadata only, skip database details (faster), named profile
 python ora-dbxchecker.py --tenancy --type exadata --nodbinfo --profile PROD --format xlsx
@@ -160,6 +178,26 @@ Multi-sheet Excel workbook with auto-filters, bold headers, and color-coded stat
 | Base Database | Base DB systems with patch/upgrade status |
 | Base DB Nodes | Node details for Base Database systems |
 | Base DB Patches | Available patches and upgrade history |
+| Metrics *(with `--include-metrics`)* | Region, resource type/name, compartment, avg/peak CPU %, avg/peak Memory %, avg Storage %, peak Storage GB — one row per VM Cluster, ADB, or Base DB System |
+
+## Usage metrics (`--include-metrics`)
+
+When `--include-metrics` is passed the tool queries OCI Monitoring for the last 7 days of usage data (1-hour resolution) for every VM Cluster, ADB, and Base DB System collected.
+
+| Metric | VM Cluster | ADB | Base DB |
+|--------|-----------|-----|---------|
+| Avg CPU % | ✓ | ✓ | ✓ |
+| Peak CPU % | ✓ | ✓ | ✓ |
+| Avg Memory % | ✓ *(requires DB Mgmt)* | — | — |
+| Peak Memory % | ✓ *(requires DB Mgmt)* | — | — |
+| Avg Storage % | ✓ | ✓ | ✓ |
+| Peak Storage GB | ✓ | ✓ | ✓ |
+
+**Notes:**
+- Memory metrics for VM Clusters use the `oracle_oci_database_cluster` namespace, which requires Oracle Database Management to be enabled on the cluster. Fields show N/A when not available.
+- CPU and storage use the `oci_database` namespace (VM Clusters, Base DB) or `oci_autonomous_database` (ADB).
+- The flag adds latency proportional to the number of resources found (several API calls per resource).
+- Requires `Allow group <group> to read metrics in tenancy` or an equivalent compartment-scoped policy.
 
 ## License
 
