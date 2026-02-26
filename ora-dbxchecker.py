@@ -103,6 +103,7 @@ Options
   --nodbinfo              Skip DB/PDB collection
   --include-metrics       Fetch 7-day CPU/Memory/Storage metrics (requires
                           Monitoring read access; adds latency per resource)
+  --show-terminated       Include TERMINATED resources (default: hidden)
   --profile TEXT          OCI config profile name  (default: DEFAULT)
   --auth TEXT             config | instance_principal | resource_principal
   --quiet                 Suppress progress output
@@ -702,7 +703,8 @@ def discover_compartments(identity_client, root_compartment_id: str,
     return compartments, name_map
 
 
-def discover_infrastructures(db_client, compartment_ids: list[str], console: Console) -> list[tuple[str, str]]:
+def discover_infrastructures(db_client, compartment_ids: list[str], console: Console,
+                             hide_terminated: bool = True) -> list[tuple[str, str]]:
     """Return [(infra_ocid, compartment_id), …] across all compartments."""
     results: list[tuple[str, str]] = []
 
@@ -721,7 +723,10 @@ def discover_infrastructures(db_client, compartment_ids: list[str], console: Con
                     db_client.list_cloud_exadata_infrastructures,
                     compartment_id=cid,
                 )
-                return [(infra.id, cid) for infra in resp.data]
+                return [
+                    (infra.id, cid) for infra in resp.data
+                    if not hide_terminated or infra.lifecycle_state != "TERMINATED"
+                ]
             except oci.exceptions.ServiceError as e:
                 if e.status in (401, 403, 404):
                     log.debug("Skipping compartment %s: %s", cid, e.message)
@@ -746,6 +751,7 @@ class ExadataCollector:
     def __init__(self, db_client, net_client, identity_client,
                  dns_client=None, tmc_client=None, mon_client=None,
                  skip_db_info: bool = False, include_metrics: bool = False,
+                 hide_terminated: bool = True,
                  comp_name_map: dict | None = None):
         self.db = db_client
         self.net = net_client
@@ -755,6 +761,7 @@ class ExadataCollector:
         self.mon = mon_client
         self.skip_db_info = skip_db_info
         self.include_metrics = include_metrics
+        self.hide_terminated = hide_terminated
         self._comp_name_map: dict = comp_name_map or {}
         self._subnet_cache: dict[str, SubnetInfo] = {}
         self._zone_name_cache: dict[str, str] = {}
@@ -904,10 +911,14 @@ class ExadataCollector:
                 "OCI may not expose cloud VM cluster details for this infrastructure generation."
             )
 
+        vm_data = [
+            vm for vm in vm_clusters_resp.data
+            if not self.hide_terminated or vm.lifecycle_state != "TERMINATED"
+        ]
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             futures = [
                 pool.submit(self._collect_vm_cluster, vm, infra_id, compartment_id)
-                for vm in vm_clusters_resp.data
+                for vm in vm_data
             ]
             for f in as_completed(futures):
                 try:
@@ -1597,7 +1608,8 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
 # ---------------------------------------------------------------------------
 
 def collect_exascale(db_client, network_client, compartment_ids: list,
-                     comp_name_map: dict, err_console, region: str = "N/A") -> list:
+                     comp_name_map: dict, err_console, region: str = "N/A",
+                     hide_terminated: bool = True) -> list:
     """Collect Exascale storage vaults with their VM clusters, DB homes, and databases."""
     vaults: list[ExascaleStorageVault] = []
     subnet_cache: dict = {}
@@ -1628,6 +1640,8 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
             continue
 
         for v in resp.data:
+            if hide_terminated and _s(v.lifecycle_state) == "TERMINATED":
+                continue
             vault = ExascaleStorageVault(
                 name=_s(v.display_name),
                 region=region,
@@ -1648,6 +1662,8 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
                     exascale_db_storage_vault_id=v.id,
                 )
                 for vc in vc_resp.data:
+                    if hide_terminated and _s(vc.lifecycle_state) == "TERMINATED":
+                        continue
                     cluster = ExascaleVmCluster(
                         name=_s(vc.display_name),
                         vm_cluster_id=vc.id,
@@ -1766,7 +1782,8 @@ def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
 
 def collect_adb(db_client, network_client, compartment_ids: list,
                 comp_name_map: dict, err_console, region: str = "N/A",
-                mon_client=None, include_metrics: bool = False) -> tuple:
+                mon_client=None, include_metrics: bool = False,
+                hide_terminated: bool = True) -> tuple:
     """Collect AVM clusters (dedicated ADB) and serverless Autonomous Databases."""
     avm_clusters: list[CloudAutonomousVmCluster] = []
     adb_serverless: list[AutonomousDB] = []
@@ -1781,6 +1798,8 @@ def collect_adb(db_client, network_client, compartment_ids: list,
                 compartment_id=comp_id,
             )
             for avm in resp.data:
+                if hide_terminated and _s(avm.lifecycle_state) == "TERMINATED":
+                    continue
                 cluster = CloudAutonomousVmCluster(
                     name=_s(avm.display_name),
                     region=region,
@@ -1852,6 +1871,8 @@ def collect_adb(db_client, network_client, compartment_ids: list,
             for d in srv_resp.data:
                 if getattr(d, "is_dedicated", False):
                     continue  # dedicated ones already collected above
+                if hide_terminated and _s(d.lifecycle_state) == "TERMINATED":
+                    continue
                 db_obj = _adb_from_oci(
                     d, comp_id, comp_name, subnet_cache, network_client,
                     is_dedicated=False, container_id="", region=region,
@@ -1866,6 +1887,11 @@ def collect_adb(db_client, network_client, compartment_ids: list,
             if e.status not in (401, 403, 404):
                 log.warning("Failed to list serverless ADB in %s: %s", comp_id, e.message)
 
+    # Deduplicate by OCID — OCI may return the same resource for both the
+    # tenancy root and the sub-compartment that actually owns it.
+    avm_clusters = list({c.avm_cluster_id: c for c in avm_clusters}.values())
+    adb_serverless = list({d.db_id: d for d in adb_serverless}.values())
+
     if avm_clusters or adb_serverless:
         err_console.print(
             f"  Found [bold]{len(avm_clusters)}[/bold] AVM cluster(s), "
@@ -1876,7 +1902,8 @@ def collect_adb(db_client, network_client, compartment_ids: list,
 
 def collect_base_db(db_client, network_client, compartment_ids: list,
                     comp_name_map: dict, err_console, region: str = "N/A",
-                    mon_client=None, include_metrics: bool = False) -> list:
+                    mon_client=None, include_metrics: bool = False,
+                    hide_terminated: bool = True) -> list:
     """Collect Base Database Systems with DB homes and databases."""
     systems: list[BaseDBSystem] = []
     subnet_cache: dict = {}
@@ -1907,6 +1934,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
             continue
 
         for s_data in resp.data:
+            if hide_terminated and _s(s_data.lifecycle_state) == "TERMINATED":
+                continue
             # storage_volume_performance_mode is often omitted in list responses;
             # fall back to get_db_system to obtain the full detail.
             perf_mode = getattr(s_data, "storage_volume_performance_mode", None)
@@ -2068,6 +2097,9 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                 )
 
             systems.append(system)
+
+    # Deduplicate by OCID — same OCI cross-compartment API quirk as ADB.
+    systems = list({s.system_id: s for s in systems}.values())
 
     if systems:
         err_console.print(f"  Found [bold]{len(systems)}[/bold] Base DB system(s)")
@@ -4461,7 +4493,9 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
               help="Limit scan to a specific OCI region name (default: all subscribed regions).")
 @click.option("--include-metrics", "include_metrics", is_flag=True, default=False,
               help="Fetch 7-day CPU/Memory/Storage usage metrics (slower; requires Monitoring read access).")
-def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, quiet, debug, db_type, region_filter, include_metrics):
+@click.option("--show-terminated", "show_terminated", is_flag=True, default=False,
+              help="Include TERMINATED resources in output (default: hidden).")
+def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, quiet, debug, db_type, region_filter, include_metrics, show_terminated):
     """Oracle Database Cloud Report — multi-service OCI database scanner.
 
     \b
@@ -4527,7 +4561,8 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             collector = ExadataCollector(db_client, net_client, id_client,
                                          dns_client=dns_client, tmc_client=tmc_client,
                                          mon_client=mon_client, skip_db_info=nodbinfo,
-                                         include_metrics=include_metrics)
+                                         include_metrics=include_metrics,
+                                         hide_terminated=not show_terminated)
             infra = collector.collect_infrastructure(ocid, comp_id,
                                                      region=oci_config.get("region", "N/A"))
             infras.append(infra)
@@ -4582,25 +4617,29 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         for region in all_regions:
             err_console.print(f"  Region [bold cyan]{region}[/bold cyan]…")
             r_db, r_net, r_id, r_dns, r_tmc, r_mon = build_region_clients(oci_config, oci_signer, region)
+            hide_terminated = not show_terminated
             collector = ExadataCollector(r_db, r_net, r_id,
                                          dns_client=r_dns, tmc_client=r_tmc, mon_client=r_mon,
                                          skip_db_info=nodbinfo, include_metrics=include_metrics,
+                                         hide_terminated=hide_terminated,
                                          comp_name_map=comp_name_map)
 
             if db_type in ("all", "exadata"):
-                infra_refs = discover_infrastructures(r_db, compartment_ids, err_console)
+                infra_refs = discover_infrastructures(r_db, compartment_ids, err_console,
+                                                      hide_terminated=hide_terminated)
                 infras.extend(_collect_all(collector, infra_refs, err_console,
                                            region=region))
 
             if db_type in ("all", "exascale"):
                 exascale_vaults.extend(
                     collect_exascale(r_db, r_net, compartment_ids, comp_name_map, err_console,
-                                     region=region))
+                                     region=region, hide_terminated=hide_terminated))
 
             if db_type in ("all", "adb"):
                 avms, serverless = collect_adb(r_db, r_net, compartment_ids, comp_name_map,
                                                err_console, region=region,
-                                               mon_client=r_mon, include_metrics=include_metrics)
+                                               mon_client=r_mon, include_metrics=include_metrics,
+                                               hide_terminated=hide_terminated)
                 avm_clusters.extend(avms)
                 adb_serverless.extend(serverless)
 
@@ -4608,7 +4647,8 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                 base_systems.extend(
                     collect_base_db(r_db, r_net, compartment_ids, comp_name_map, err_console,
                                     region=region,
-                                    mon_client=r_mon, include_metrics=include_metrics))
+                                    mon_client=r_mon, include_metrics=include_metrics,
+                                    hide_terminated=hide_terminated))
 
     if not any([infras, exascale_vaults, avm_clusters, adb_serverless, base_systems]):
         err_console.print("[yellow]No database resources found.[/yellow]")

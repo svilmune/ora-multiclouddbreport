@@ -94,6 +94,7 @@ python ora-dbxchecker.py [OPTIONS]
 | `--output PATH` | Write output to file; relative paths only. Auto-generated for html/csv/json/xlsx if omitted |
 | `--nodbinfo` | Skip DB Home, Database, and PDB collection |
 | `--include-metrics` | Fetch 7-day avg/peak CPU, Memory, and Storage metrics from OCI Monitoring. Adds a Metrics sheet to XLSX and highlighted panels to text/HTML output. Requires `read metrics` IAM permission. Slower — one API call per metric per resource. |
+| `--show-terminated` | Include TERMINATED resources in output (default: TERMINATED resources are hidden) |
 | `--profile TEXT` | OCI config profile name (default: `DEFAULT`) |
 | `--auth [config\|instance_principal\|resource_principal]` | Authentication method (default: `config`) |
 | `--quiet` | Suppress progress and status messages |
