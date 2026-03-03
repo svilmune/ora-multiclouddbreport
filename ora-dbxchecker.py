@@ -1290,11 +1290,11 @@ class ExadataCollector:
                 redo_storage_gb=redo_storage_gb,
                 connection_strings=conn,
             )
-            db.pdbs = self._collect_pdbs(d.id)
+            db.pdbs = self._collect_pdbs(d.id, cdb_encryption=encryption)
             dbs.append(db)
         return dbs
 
-    def _collect_pdbs(self, database_id: str) -> list[PDB]:
+    def _collect_pdbs(self, database_id: str, cdb_encryption: str = "N/A") -> list[PDB]:
         pdbs: list[PDB] = []
         try:
             resp = list_call_get_all_results(
@@ -1318,8 +1318,8 @@ class ExadataCollector:
                     f"{nd.node_name}: {nd.open_mode}" for nd in node_details
                 )
 
-            # PDB-level encryption key
-            pdb_encryption = "OCI KMS" if getattr(p, "kms_key_id", None) else "N/A"
+            # PDB-level encryption: use own kms_key_id if set, otherwise inherit from CDB
+            pdb_encryption = "OCI KMS" if getattr(p, "kms_key_id", None) else cdb_encryption
 
             pdbs.append(PDB(
                 name=_s(p.pdb_name),
@@ -1337,7 +1337,7 @@ class ExadataCollector:
 # (reused by Exascale, Base DB collectors and available for future collectors)
 # ---------------------------------------------------------------------------
 
-def _collect_pdbs_for(db_client, database_id: str) -> list:
+def _collect_pdbs_for(db_client, database_id: str, cdb_encryption: str = "N/A") -> list:
     """Collect pluggable databases for a given CDB database ID."""
     pdbs: list[PDB] = []
     try:
@@ -1358,7 +1358,8 @@ def _collect_pdbs_for(db_client, database_id: str) -> list:
             node_open_modes = ", ".join(
                 f"{nd.node_name}: {nd.open_mode}" for nd in node_details
             )
-        pdb_encryption = "OCI KMS" if getattr(p, "kms_key_id", None) else "N/A"
+        # PDB-level encryption: use own kms_key_id if set, otherwise inherit from CDB
+        pdb_encryption = "OCI KMS" if getattr(p, "kms_key_id", None) else cdb_encryption
         pdbs.append(PDB(
             name=_s(p.pdb_name),
             lifecycle_state=_s(p.lifecycle_state),
@@ -1461,7 +1462,7 @@ def _collect_databases_for(db_client, compartment_id: str, db_home_id: str) -> l
             redo_storage_gb=redo_storage_gb,
             connection_strings=conn,
         )
-        db.pdbs = _collect_pdbs_for(db_client, d.id)
+        db.pdbs = _collect_pdbs_for(db_client, d.id, cdb_encryption=encryption)
         dbs.append(db)
     return dbs
 
