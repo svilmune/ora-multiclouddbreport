@@ -4594,6 +4594,605 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
     wb.save(output_file)
 
 # ---------------------------------------------------------------------------
+# PDF Renderer
+# ---------------------------------------------------------------------------
+
+def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
+               output_file: str, tenancy_name: str = ""):
+    """Render report as a PDF file using fpdf2."""
+    try:
+        from fpdf import FPDF, TextStyle
+    except ImportError:
+        raise SystemExit(
+            "PDF output requires fpdf2. Install it with: pip install fpdf2"
+        )
+
+    # ── Font setup ──────────────────────────────────────────────────────────
+    _SUPP = "/System/Library/Fonts/Supplemental"
+    _FONT_REGULAR   = os.path.join(_SUPP, "Arial.ttf")
+    _FONT_BOLD      = os.path.join(_SUPP, "Arial Bold.ttf")
+    _FONT_ITALIC    = os.path.join(_SUPP, "Arial Italic.ttf")
+    _FONT_UNICODE   = "/Library/Fonts/Arial Unicode.ttf"
+
+    _use_arial   = os.path.isfile(_FONT_REGULAR) and os.path.isfile(_FONT_BOLD)
+    _use_unicode = os.path.isfile(_FONT_UNICODE)
+
+    # Body font name used throughout
+    _FONT = "Arial" if _use_arial else "Helvetica"
+
+    # ── Colour palette (matches HTML CSS vars) ───────────────────────────────
+    C_PRIMARY   = (37,  99,  235)   # blue-600
+    C_PRIMARY_L = (219, 234, 254)   # blue-100 (light fill)
+    C_SURFACE   = (248, 250, 252)   # slate-50
+    C_BORDER    = (226, 232, 240)   # slate-200
+    C_TEXT      = (30,  41,  59)    # slate-800
+    C_LABEL     = (71,  85,  105)   # slate-600
+    C_FAINT     = (148, 163, 184)   # slate-400
+    C_WHITE     = (255, 255, 255)
+    C_AVAIL     = (13,  148, 136)   # teal-600
+    C_STOPPED   = (194, 65,  12)    # orange-700
+    C_OTHER     = (146, 64,  14)    # amber-800
+
+    def _state_color(state: str):
+        if state in GOOD_STATES:
+            return C_AVAIL
+        if state in BAD_STATES:
+            return C_STOPPED
+        return C_OTHER
+
+    def _state_text(state: str) -> str:
+        """Return state string with icon prefix."""
+        if _use_unicode:
+            icon = {True: "✓", False: "✗"}.get(state in GOOD_STATES,
+                   "✓" if state in GOOD_STATES else ("✗" if state in BAD_STATES else "●"))
+            if state in GOOD_STATES:
+                icon = "✓"
+            elif state in BAD_STATES:
+                icon = "✗"
+            else:
+                icon = "●"
+        else:
+            if state in GOOD_STATES:
+                icon = "(+)"
+            elif state in BAD_STATES:
+                icon = "(x)"
+            else:
+                icon = "(-)"
+        return f"{icon} {state}"
+
+    # ── OraclePDF class ──────────────────────────────────────────────────────
+    class OraclePDF(FPDF):
+        def __init__(self, tenancy: str = ""):
+            super().__init__("P", "mm", "A4")
+            self._tenancy = tenancy
+
+        def header(self):
+            self.set_font(_FONT, "B", 9)
+            self.set_fill_color(*C_PRIMARY)
+            self.set_text_color(*C_WHITE)
+            right_text = f"  {self._tenancy}" if self._tenancy else ""
+            self.cell(0, 8, f"  Oracle Database Cloud Report{right_text}",
+                      fill=True, new_x="LMARGIN", new_y="NEXT")
+            self.ln(3)
+
+        def footer(self):
+            self.set_y(-14)
+            self.set_font(_FONT, "", 8)
+            self.set_text_color(*C_FAINT)
+            self.cell(0, 5, f"Version {VERSION}")
+            self.cell(0, 5, f"Page {self.page_no()}", align="R")
+
+    # ── TOC renderer (appended at end after all page numbers are known) ──────
+    def _append_toc(pdf):
+        """Add TOC page(s) at the end of the document using the built outline."""
+        pdf.add_page()
+        pdf.set_font(_FONT, "B", 13)
+        pdf.set_text_color(*C_PRIMARY)
+        pdf.cell(0, 9, "Table of Contents", new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(2)
+        pdf.set_draw_color(*C_PRIMARY)
+        pdf.set_line_width(0.5)
+        pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
+        pdf.ln(4)
+        pdf.set_font(_FONT, "", 9)
+        for section in pdf._outline:
+            indent_mm = section.level * 6
+            pdf.set_text_color(*C_TEXT)
+            link = pdf.add_link(page=section.page_number)
+            label_w = pdf.w - pdf.l_margin - pdf.r_margin - 12 - indent_mm
+            pdf.set_x(pdf.l_margin + indent_mm)
+            pdf.cell(label_w, 5.5, section.name, link=link)
+            pdf.set_text_color(*C_FAINT)
+            pdf.cell(12, 5.5, str(section.page_number), align="R",
+                     new_x="LMARGIN", new_y="NEXT")
+
+    # ── Layout helpers ────────────────────────────────────────────────────────
+    def _h1(pdf, text: str):
+        """Top-level section heading, registered with TOC."""
+        pdf.start_section(text, level=0)
+        pdf.set_font(_FONT, "B", 13)
+        pdf.set_text_color(*C_PRIMARY)
+        pdf.cell(0, 9, text, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_draw_color(*C_PRIMARY)
+        pdf.set_line_width(0.4)
+        pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
+        pdf.ln(3)
+
+    def _h2(pdf, text: str):
+        """Sub-section heading, registered with TOC."""
+        pdf.start_section(text, level=1)
+        pdf.set_font(_FONT, "B", 10)
+        pdf.set_text_color(*C_TEXT)
+        pdf.cell(0, 7, text, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_draw_color(*C_BORDER)
+        pdf.set_line_width(0.3)
+        pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
+        pdf.ln(2)
+
+    def _kv_table(pdf, rows: list[tuple]):
+        """Render a 2-column key-value properties table."""
+        label_w = 52
+        val_w = pdf.w - pdf.l_margin - pdf.r_margin - label_w
+        pdf.set_font(_FONT, "", 9)
+        for i, (label, value) in enumerate(rows):
+            fill = i % 2 == 1
+            bg = C_SURFACE if fill else C_WHITE
+            pdf.set_fill_color(*bg)
+            # Label cell
+            pdf.set_text_color(*C_LABEL)
+            pdf.set_font(_FONT, "B", 9)
+            pdf.cell(label_w, 5.5, str(label), border="B", fill=True)
+            # Value cell — use unicode font if value has unicode state chars
+            val_str = str(value) if value is not None else "N/A"
+            pdf.set_text_color(*C_TEXT)
+            pdf.set_font(_FONT, "", 9)
+            pdf.cell(val_w, 5.5, val_str, border="B", fill=True,
+                     new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(3)
+
+    def _kv_state_row(pdf, label: str, state: str):
+        """Single KV row where value is a coloured state indicator."""
+        label_w = 52
+        val_w = pdf.w - pdf.l_margin - pdf.r_margin - label_w
+        pdf.set_fill_color(*C_SURFACE)
+        pdf.set_text_color(*C_LABEL)
+        pdf.set_font(_FONT, "B", 9)
+        pdf.cell(label_w, 5.5, label, border="B", fill=True)
+        color = _state_color(state)
+        text = _state_text(state)
+        if _use_unicode:
+            pdf.set_font("ArialUni", "", 9)
+        else:
+            pdf.set_font(_FONT, "B", 9)
+        pdf.set_text_color(*color)
+        pdf.cell(val_w, 5.5, text, border="B", fill=True, new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(0)
+
+    def _data_table(pdf, headers: list[str], rows: list[list], col_widths: list[float],
+                    state_cols: set[int] | None = None):
+        """Multi-column data table with blue header row and alternating fills."""
+        if state_cols is None:
+            state_cols = set()
+        page_w = pdf.w - pdf.l_margin - pdf.r_margin
+        # Scale columns to available width
+        total = sum(col_widths)
+        if total > 0:
+            scale = page_w / total
+            col_widths = [w * scale for w in col_widths]
+
+        # Header row
+        pdf.set_fill_color(*C_PRIMARY)
+        pdf.set_text_color(*C_WHITE)
+        pdf.set_font(_FONT, "B", 8)
+        for h, w in zip(headers, col_widths):
+            pdf.cell(w, 6.5, str(h), fill=True)
+        pdf.ln()
+
+        # Data rows
+        pdf.set_font(_FONT, "", 8)
+        for i, row in enumerate(rows):
+            fill = i % 2 == 1
+            bg = C_SURFACE if fill else C_WHITE
+            pdf.set_fill_color(*bg)
+            for j, (cell, w) in enumerate(zip(row, col_widths)):
+                cell_str = str(cell) if cell is not None else ""
+                if j in state_cols:
+                    color = _state_color(cell_str)
+                    text = _state_text(cell_str)
+                    if _use_unicode:
+                        pdf.set_font("ArialUni", "", 8)
+                    else:
+                        pdf.set_font(_FONT, "", 8)
+                    pdf.set_text_color(*color)
+                    pdf.cell(w, 5.5, text, fill=fill)
+                    pdf.set_font(_FONT, "", 8)
+                    pdf.set_text_color(*C_TEXT)
+                else:
+                    pdf.set_text_color(*C_TEXT)
+                    pdf.cell(w, 5.5, cell_str, fill=fill)
+            pdf.ln()
+        pdf.ln(3)
+
+    def _note(pdf, text: str):
+        """Warning/note box."""
+        pdf.set_fill_color(254, 243, 199)   # amber-100
+        pdf.set_text_color(146, 64, 14)     # amber-800
+        pdf.set_font(_FONT, "B", 8)
+        pdf.multi_cell(0, 5.5, text, fill=True, new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(2)
+
+    # ── Section renderers ─────────────────────────────────────────────────────
+    def _render_infra_pdf(pdf, infra):
+        _h1(pdf, f"Exadata Infrastructure: {infra.name}")
+        rows = [
+            ("Region", getattr(infra, "region", "N/A")),
+            ("Shape", infra.shape),
+            ("Availability Domain", infra.availability_domain),
+            ("Compartment", infra.compartment_name or infra.compartment_id),
+            ("Compute Nodes", infra.compute_count),
+            ("Max OCPUs", infra.max_cpu_count),
+            ("Storage Nodes", infra.storage_count),
+            ("Storage Size", f"{infra.storage_size_tb} TB"),
+            ("DB Server Version", f"v{infra.db_server_version}"),
+            ("Storage Server Version", infra.storage_server_version),
+            ("Created", infra.time_created),
+            ("Subscription", infra.subscription_id),
+        ]
+        _kv_table(pdf, rows)
+        if infra.notes:
+            _note(pdf, infra.notes)
+
+        # Capacity table
+        cap = _capacity_summary(infra)
+        pdf.set_font(_FONT, "B", 10)
+        pdf.set_text_color(*C_TEXT)
+        pdf.cell(0, 7, "Capacity Available", new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1)
+        _data_table(pdf,
+            ["Resource", "Total", "Used", "Available"],
+            [
+                [cap["cpu_label"], _fmt_num(cap["total_cpu"]), _fmt_num(cap["used_cpu"]), _fmt_num(cap["avail_cpu"])],
+                ["Memory (GB)", _fmt_num(cap["total_mem_gb"]), _fmt_num(cap["used_mem_gb"]), _fmt_num(cap["avail_mem_gb"])],
+                ["Local/OS (GB)", _fmt_num(cap["total_local_gb"]), _fmt_num(cap["used_local_gb"]), _fmt_num(cap["avail_local_gb"])],
+                ["ASM Storage (TB)", _fmt_num(cap["total_asm_tb"]), _fmt_num(cap["used_asm_tb"]), _fmt_num(cap["avail_asm_tb"])],
+            ],
+            [52, 30, 30, 30])
+        if cap.get("capacity_note"):
+            _note(pdf, cap["capacity_note"])
+
+        for vm in infra.vm_clusters:
+            _render_vm_cluster_pdf(pdf, vm)
+
+    def _render_vm_cluster_pdf(pdf, vm):
+        _h1(pdf, f"Cloud VM Cluster: {vm.name}")
+        rows = [
+            ("GI / System Version", vm.system_version),
+            ("OCPUs", vm.cpu_core_count),
+            ("Memory (GB)", vm.memory_gb),
+            ("Node Count", vm.node_count),
+            ("Local Storage (GB)", vm.db_node_storage_size_in_gbs),
+            ("Cluster Storage (TB)", vm.cluster_storage_size_tb),
+            ("License", vm.license_model),
+            ("DATA Diskgroup", f"{vm.data_storage_pct}%"),
+            ("SCAN DNS", vm.scan_dns_name),
+            ("SCAN IPs", vm.scan_ips),
+            ("Client Subnet", f"{vm.client_subnet.name} ({vm.client_subnet.cidr_block})"),
+            ("Backup Subnet", f"{vm.backup_subnet.name} ({vm.backup_subnet.cidr_block})"),
+            ("Availability Domain", vm.availability_domain),
+            ("Cloud Provider(s)", vm.cloud_providers),
+            ("Created", vm.time_created),
+        ]
+        _kv_table(pdf, rows)
+        _kv_state_row(pdf, "Cluster State", vm.lifecycle_state)
+        pdf.ln(2)
+
+        # DB Nodes
+        if vm.db_nodes:
+            pdf.set_font(_FONT, "B", 10)
+            pdf.set_text_color(*C_TEXT)
+            pdf.cell(0, 7, "DB Nodes", new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(1)
+            node_rows = [[n.hostname, n.lifecycle_state, n.cpu_core_count,
+                          n.memory_size_in_gbs, n.client_ip, n.fault_domain]
+                         for n in vm.db_nodes]
+            _data_table(pdf,
+                ["Hostname", "State", "CPUs", "Mem (GB)", "Client IP", "Fault Domain"],
+                node_rows, [58, 32, 14, 18, 28, 30], state_cols={1})
+
+        # Metrics
+        if vm.metrics:
+            m = vm.metrics
+            pdf.set_font(_FONT, "B", 10)
+            pdf.set_text_color(*C_TEXT)
+            pdf.cell(0, 7, "7-Day Usage Metrics", new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(1)
+            def _pct(a, p):
+                parts = []
+                if a is not None: parts.append(f"avg {a}%")
+                if p is not None: parts.append(f"peak {p}%")
+                return " / ".join(parts) or "N/A"
+            _kv_table(pdf, [
+                ("CPU Utilisation", _pct(m.avg_cpu_pct, m.max_cpu_pct)),
+                ("Memory Util.", _pct(m.avg_mem_pct, m.max_mem_pct)),
+                ("Storage Util.", _pct(m.avg_storage_pct, None)),
+                ("Peak Storage Used", f"{m.max_storage_gb} GB" if m.max_storage_gb else "N/A"),
+            ])
+
+        # Databases
+        for home in vm.db_homes:
+            _h2(pdf, f"DB Home: {home.name}  (v{home.db_version})")
+            for db in home.databases:
+                pdf.set_font(_FONT, "B", 9)
+                pdf.set_text_color(*C_TEXT)
+                pdf.cell(0, 6, f"Database: {db.name}", new_x="LMARGIN", new_y="NEXT")
+                _kv_state_row(pdf, "Status", db.lifecycle_state)
+                db_rows = [
+                    ("DB Unique Name", db.db_unique_name if db.db_unique_name != db.name else ""),
+                    ("Character Set", db.character_set),
+                    ("Encryption", db.encryption),
+                    ("Backups Enabled", db.backup_enabled),
+                    ("Backup Window", db.backup_window),
+                    ("Retention (days)", db.recovery_window_days),
+                ]
+                if db.dg_role not in ("None", "N/A"):
+                    db_rows.append(("Data Guard Role", db.dg_role))
+                _kv_table(pdf, [(k, v) for k, v in db_rows if v not in ("", "N/A")])
+                for pdb in db.pdbs:
+                    pdf.set_font(_FONT, "I", 8)
+                    pdf.set_text_color(*C_LABEL)
+                    pdf.cell(0, 5, f"  PDB: {pdb.name}", new_x="LMARGIN", new_y="NEXT")
+                    _kv_state_row(pdf, "  PDB State", pdb.lifecycle_state)
+                    _kv_state_row(pdf, "  Open Mode", pdb.open_mode)
+                    pdf.ln(1)
+
+    def _render_exascale_pdf(pdf, vaults):
+        if not vaults:
+            return
+        _h1(pdf, "Exascale Database Service")
+        for vault in vaults:
+            _h2(pdf, f"Storage Vault: {vault.name}")
+            _kv_state_row(pdf, "State", vault.lifecycle_state)
+            _kv_table(pdf, [
+                ("Compartment", vault.compartment_name or vault.compartment_id),
+                ("Availability Domain", vault.availability_domain),
+                ("Total Storage (GB)", vault.total_storage_gb),
+                ("Free Storage (GB)", vault.free_storage_gb),
+                ("VM Cluster Count", vault.vm_cluster_count),
+                ("Created", vault.time_created),
+            ])
+            for cluster in vault.vm_clusters:
+                _h2(pdf, f"Exascale VM Cluster: {cluster.name}")
+                _kv_state_row(pdf, "State", cluster.lifecycle_state)
+                _kv_table(pdf, [
+                    ("GI Version", cluster.gi_version),
+                    ("System Version", cluster.system_version),
+                    ("OCPUs", cluster.cpu_core_count),
+                    ("Memory (GB)", cluster.memory_gb),
+                    ("Nodes", cluster.node_count),
+                    ("Created", cluster.time_created),
+                ])
+
+    def _render_adb_pdf(pdf, avm_clusters, adb_serverless):
+        if not avm_clusters and not adb_serverless:
+            return
+        _h1(pdf, "Autonomous Database")
+        if avm_clusters:
+            for avm in avm_clusters:
+                _h2(pdf, f"AVM Cluster: {avm.name}")
+                _kv_state_row(pdf, "State", avm.lifecycle_state)
+                _kv_table(pdf, [
+                    ("Compartment", avm.compartment_name or avm.compartment_id),
+                    ("OCPUs", avm.cpu_core_count),
+                    ("Available CPUs", avm.available_cpus),
+                    ("Memory (GB)", avm.memory_size_in_gbs),
+                    ("Created", avm.time_created),
+                ])
+                for container in avm.containers:
+                    _h2(pdf, f"Container DB: {container.name}")
+                    _kv_state_row(pdf, "State", container.lifecycle_state)
+                    _kv_table(pdf, [
+                        ("DB Version", container.db_version),
+                        ("Compute Model", container.compute_model),
+                        ("Total CPUs", container.total_cpus),
+                        ("Available CPUs", container.available_cpus),
+                        ("Created", container.time_created),
+                    ])
+                    for db in container.databases:
+                        _render_adb_entry_pdf(pdf, db)
+        if adb_serverless:
+            pdf.set_font(_FONT, "B", 10)
+            pdf.set_text_color(*C_TEXT)
+            pdf.cell(0, 7, "Autonomous Database Serverless (ADB-S)", new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(1)
+            for db in adb_serverless:
+                _render_adb_entry_pdf(pdf, db)
+
+    def _render_adb_entry_pdf(pdf, db):
+        _h2(pdf, f"ADB: {db.name}")
+        _kv_state_row(pdf, "State", db.lifecycle_state)
+        rows = [
+            ("DB Name", db.db_name),
+            ("Workload", db.db_workload),
+            ("Version", db.db_version),
+            ("Compute Model", db.compute_model),
+            ("OCPUs / ECPUs", db.cpu_core_count if db.compute_model and db.compute_model.upper() == "OCPU" else db.compute_count),
+            ("Storage (TB)", db.data_storage_size_in_tbs),
+            ("Auto Scaling", db.is_auto_scaling_enabled),
+            ("Created", db.time_created),
+        ]
+        _kv_table(pdf, [(k, v) for k, v in rows if str(v) not in ("N/A", "None", "")])
+
+    def _render_base_db_pdf(pdf, base_systems):
+        if not base_systems:
+            return
+        _h1(pdf, "Base Database Service (DB Systems)")
+        for system in base_systems:
+            _h2(pdf, f"DB System: {system.name}")
+            _kv_state_row(pdf, "State", system.lifecycle_state)
+            _kv_table(pdf, [
+                ("Compartment", system.compartment_name or system.compartment_id),
+                ("Shape", system.shape),
+                ("Availability Domain", system.availability_domain),
+                ("CPU Cores", system.cpu_core_count),
+                ("Memory (GB)", system.memory_size_in_gbs),
+                ("Nodes", system.node_count),
+                ("Edition", system.database_edition),
+                ("License", system.license_model),
+                ("Hostname", system.hostname),
+                ("SCAN DNS", system.scan_dns_name),
+                ("Data Storage (GB)", system.data_storage_size_in_gbs),
+                ("Time Zone", system.time_zone),
+                ("Created", system.time_created),
+            ])
+
+            if system.metrics:
+                m = system.metrics
+                def _pct(a, p=None):
+                    parts = []
+                    if a is not None: parts.append(f"avg {a}%")
+                    if p is not None: parts.append(f"peak {p}%")
+                    return " / ".join(parts) or "N/A"
+                pdf.set_font(_FONT, "B", 9)
+                pdf.set_text_color(*C_TEXT)
+                pdf.cell(0, 6, "7-Day Metrics", new_x="LMARGIN", new_y="NEXT")
+                _kv_table(pdf, [
+                    ("CPU Utilisation", _pct(m.avg_cpu_pct, m.max_cpu_pct)),
+                    ("Storage Util.", _pct(m.avg_storage_pct)),
+                    ("Peak Storage Used", f"{m.max_storage_gb} GB" if m.max_storage_gb else "N/A"),
+                ])
+
+            if system.db_nodes:
+                pdf.set_font(_FONT, "B", 9)
+                pdf.set_text_color(*C_TEXT)
+                pdf.cell(0, 6, "DB Nodes", new_x="LMARGIN", new_y="NEXT")
+                pdf.ln(1)
+                _data_table(pdf,
+                    ["Hostname", "State", "Fault Domain", "CPUs", "Mem (GB)", "IP"],
+                    [[n.hostname, n.lifecycle_state, n.fault_domain,
+                      n.cpu_core_count, n.memory_size_in_gbs, n.ip_address]
+                     for n in system.db_nodes],
+                    [55, 30, 30, 14, 18, 25], state_cols={1})
+
+            for home in system.db_homes:
+                _h2(pdf, f"DB Home: {home.name}  (v{home.db_version})")
+                for db in home.databases:
+                    pdf.set_font(_FONT, "B", 9)
+                    pdf.set_text_color(*C_TEXT)
+                    pdf.cell(0, 6, f"Database: {db.name}", new_x="LMARGIN", new_y="NEXT")
+                    _kv_state_row(pdf, "Status", db.lifecycle_state)
+                    db_kv = [
+                        ("DB Unique Name", db.db_unique_name if db.db_unique_name != db.name else ""),
+                        ("Character Set", db.character_set),
+                        ("Encryption", db.encryption),
+                        ("Backups Enabled", db.backup_enabled),
+                        ("Retention (days)", db.recovery_window_days),
+                    ]
+                    if db.dg_role not in ("None", "N/A"):
+                        db_kv.append(("Data Guard Role", db.dg_role))
+                    _kv_table(pdf, [(k, v) for k, v in db_kv if str(v) not in ("", "N/A")])
+                    for pdb in db.pdbs:
+                        pdf.set_font(_FONT, "I", 8)
+                        pdf.set_text_color(*C_LABEL)
+                        pdf.cell(0, 5, f"  PDB: {pdb.name}", new_x="LMARGIN", new_y="NEXT")
+                        _kv_state_row(pdf, "  PDB State", pdb.lifecycle_state)
+                        _kv_state_row(pdf, "  Open Mode", pdb.open_mode)
+                        pdf.ln(1)
+
+    # ── Build the PDF ─────────────────────────────────────────────────────────
+    pdf = OraclePDF(tenancy_name)
+    if _use_arial:
+        pdf.add_font("Arial", fname=_FONT_REGULAR)
+        pdf.add_font("Arial", style="B", fname=_FONT_BOLD)
+        if os.path.isfile(_FONT_ITALIC):
+            pdf.add_font("Arial", style="I", fname=_FONT_ITALIC)
+    if _use_unicode:
+        pdf.add_font("ArialUni", fname=_FONT_UNICODE)
+
+    pdf.set_auto_page_break(True, margin=20)
+    pdf.set_section_title_styles(
+        TextStyle(font_family=_FONT, font_style="B", font_size_pt=13,
+                  color=C_PRIMARY, t_margin=8, l_margin=0),
+        TextStyle(font_family=_FONT, font_style="B", font_size_pt=10,
+                  color=C_TEXT, t_margin=5, l_margin=0),
+    )
+
+    pdf.add_page()
+    pdf.set_margins(15, 15, 15)
+
+    # Cover block
+    now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
+    pdf.set_font(_FONT, "B", 18)
+    pdf.set_text_color(*C_PRIMARY)
+    pdf.cell(0, 12, "Oracle Database Cloud Report", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font(_FONT, "", 10)
+    pdf.set_text_color(*C_TEXT)
+    if tenancy_name:
+        pdf.cell(0, 7, f"Tenancy: {tenancy_name}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 7, f"Generated: {now}", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
+    # Summary counts
+    summary = []
+    if infras:          summary.append(f"{len(infras)} Exadata infrastructure(s)")
+    if exascale_vaults: summary.append(f"{len(exascale_vaults)} Exascale vault(s)")
+    if avm_clusters:    summary.append(f"{len(avm_clusters)} AVM cluster(s)")
+    if adb_serverless:  summary.append(f"{len(adb_serverless)} ADB serverless")
+    if base_systems:    summary.append(f"{len(base_systems)} Base DB system(s)")
+    total_res = sum(len(x) for x in [infras, exascale_vaults, avm_clusters, adb_serverless, base_systems])
+    pdf.set_font(_FONT, "", 9)
+    pdf.set_text_color(*C_LABEL)
+    pdf.cell(0, 6, f"Contains {total_res} resource(s): " + ", ".join(summary),
+             new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 6, "Table of Contents is on the last page(s) of this document.",
+             new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(6)
+
+    # TOC is appended after all content (page numbers known at that point)
+
+    # Deployment overview (infra summary table)
+    if infras:
+        _h1(pdf, "Deployment Overview")
+        _data_table(pdf,
+            ["Name", "Region", "Compartment", "Shape", "State"],
+            [[i.name, getattr(i, "region", "N/A"), i.compartment_name or "",
+              i.shape, i.lifecycle_state if hasattr(i, "lifecycle_state") else "N/A"]
+             for i in infras],
+            [52, 36, 40, 30, 22], state_cols={4})
+
+    # Collect distinct regions
+    seen_regions: dict = {}
+    for obj in (infras + exascale_vaults + avm_clusters + adb_serverless + base_systems):
+        seen_regions.setdefault(getattr(obj, "region", "N/A"), None)
+    all_regions = list(seen_regions)
+    multi_region = len(all_regions) > 1
+
+    for region in all_regions:
+        r_infras     = [o for o in infras          if getattr(o, "region", "N/A") == region]
+        r_vaults     = [o for o in exascale_vaults if getattr(o, "region", "N/A") == region]
+        r_avms       = [o for o in avm_clusters    if getattr(o, "region", "N/A") == region]
+        r_serverless = [o for o in adb_serverless  if getattr(o, "region", "N/A") == region]
+        r_base       = [o for o in base_systems    if getattr(o, "region", "N/A") == region]
+
+        if multi_region:
+            pdf.start_section(f"Region: {region}", level=0)
+            pdf.set_font(_FONT, "B", 13)
+            pdf.set_text_color(*C_PRIMARY)
+            pdf.cell(0, 9, f"Region: {region}", new_x="LMARGIN", new_y="NEXT")
+            pdf.set_draw_color(*C_PRIMARY)
+            pdf.set_line_width(0.4)
+            pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
+            pdf.ln(3)
+
+        for infra in r_infras:
+            _render_infra_pdf(pdf, infra)
+        _render_exascale_pdf(pdf, r_vaults)
+        _render_adb_pdf(pdf, r_avms, r_serverless)
+        _render_base_db_pdf(pdf, r_base)
+
+    _append_toc(pdf)
+    pdf.output(output_file)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -4601,7 +5200,7 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
 @click.option("--ocid", default=None, help="Scan a single Exadata Infrastructure by OCID.")
 @click.option("--compartment", default=None, help="Scan all infras under this compartment subtree.")
 @click.option("--tenancy", is_flag=True, default=False, help="Scan entire tenancy (default if no --ocid/--compartment).")
-@click.option("--format", "fmt", type=click.Choice(["text", "html", "csv", "json", "xlsx"], case_sensitive=False),
+@click.option("--format", "fmt", type=click.Choice(["text", "html", "csv", "json", "xlsx", "pdf"], case_sensitive=False),
               default="text", help="Output format (default: text).")
 @click.option("--output", "output_file", default=None, type=click.Path(), help="Write output to file.")
 @click.option("--nodbinfo", is_flag=True, default=False, help="Skip DB Home/Database/PDB collection.")
@@ -4788,7 +5387,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         sys.exit(0)
 
     # Auto-generate output filename for file-based formats when --output is not given
-    fmt_extensions = {"html": ".html", "csv": ".csv", "json": ".json", "xlsx": ".xlsx"}
+    fmt_extensions = {"html": ".html", "csv": ".csv", "json": ".json", "xlsx": ".xlsx", "pdf": ".pdf"}
     base_prefix = "exadata_report" if db_type == "exadata" else "oracle_db_report"
     if not output_file and fmt in fmt_extensions:
         # Derive a safe tenancy/compartment name suffix
@@ -4832,6 +5431,9 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
     elif fmt == "xlsx":
         render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                     tenancy_name=tenancy_name)
+    elif fmt == "pdf":
+        render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
+                   tenancy_name=tenancy_name)
 
     if output_file:
         abs_path = os.path.abspath(output_file)
