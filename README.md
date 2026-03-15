@@ -23,7 +23,7 @@ Supports tenancy-wide discovery, compartment subtree scans (by OCID or name), or
 - **Data Guard tracking** — role, protection mode, transport type, apply lag
 - **Database & PDB details** — lifecycle state, character set, encryption type, backup config, connection strings
 - **7-day usage metrics** *(optional, `--include-metrics`)* — avg/peak CPU, memory, and storage utilisation for VM Clusters, ADB, and Base DB Systems via OCI Monitoring; adds a Metrics sheet in XLSX and highlighted panels in text/HTML
-- **Multi-format output** — text (ANSI/Rich), self-contained HTML, CSV, JSON, Excel workbook (XLSX)
+- **Multi-format output** — text (ANSI/Rich), self-contained HTML, CSV, JSON, Excel workbook (XLSX), PDF
 - **Auto-named output files** — non-text formats auto-generate filenames when `--output` is omitted
 - **Parallel collection** — threaded API calls (8 workers) with progress display
 - **Flexible authentication** — OCI config file, instance principal, or resource principal
@@ -36,7 +36,7 @@ Supports tenancy-wide discovery, compartment subtree scans (by OCID or name), or
 pip install -r requirements.txt
 ```
 
-Requires `oci`, `click`, `rich`, and `openpyxl`.
+Requires `oci`, `click`, `rich`, `openpyxl`, and `fpdf2` (for PDF output).
 
 ### OCI configuration
 
@@ -90,8 +90,8 @@ python ora-dbxchecker.py [OPTIONS]
 | `--tenancy` | Scan entire tenancy |
 | `--type [all\|exadata\|exascale\|adb\|basedb]` | Limit to a specific database service type (default: `all`) |
 | `--region TEXT` | Limit scan to a specific OCI region name (default: all subscribed regions) |
-| `--format [text\|html\|csv\|json\|xlsx]` | Output format (default: `text`) |
-| `--output PATH` | Write output to file; relative paths only. Auto-generated for html/csv/json/xlsx if omitted |
+| `--format [text\|html\|csv\|json\|xlsx\|pdf]` | Output format (default: `text`) |
+| `--output PATH` | Write output to file; relative paths only. Auto-generated for html/csv/json/xlsx/pdf if omitted |
 | `--nodbinfo` | Skip DB Home, Database, and PDB collection |
 | `--include-metrics` | Fetch 7-day avg/peak CPU, Memory, and Storage metrics from OCI Monitoring. Adds a Metrics sheet to XLSX and highlighted panels to text/HTML output. Requires `read metrics` IAM permission. Slower — one API call per metric per resource. |
 | `--show-terminated` | Include TERMINATED resources in output (default: TERMINATED resources are hidden) |
@@ -133,6 +133,12 @@ python ora-dbxchecker.py --tenancy --type exadata --nodbinfo --profile PROD --fo
 
 # Instance principal auth (from OCI compute), full tenancy HTML report
 python ora-dbxchecker.py --tenancy --auth instance_principal --format html
+
+# Full tenancy PDF report (auto-named file)
+python ora-dbxchecker.py --tenancy --format pdf
+
+# PDF report to a specific file
+python ora-dbxchecker.py --tenancy --format pdf --output report.pdf
 ```
 
 ## Output formats
@@ -143,7 +149,11 @@ Rich terminal output with colored panels, tables, and tree views. Covers infrast
 
 ### HTML
 
-Self-contained HTML file with embedded CSS. Includes color-coded state indicators, connection strings, update availability, and a summary table for multi-infrastructure scans. Sections for each service type are rendered when data is available.
+Self-contained HTML file with embedded CSS and a modern colour-blind-friendly palette. Includes collapsible sections, a sticky navigation bar, colour-coded state badges, connection strings, update availability, and a summary table for multi-infrastructure scans. Sections for each service type are rendered when data is available.
+
+### PDF
+
+A4 portrait PDF report matching the HTML colour palette. Includes a branded page header and footer (report title, tenancy name, version, and page number on every page), a cover page with resource summary, and the full report content structured as key-value property tables and multi-column data tables. State indicators are colour-coded (teal/orange/amber). Requires `fpdf2` (`pip install fpdf2`).
 
 ### CSV
 
