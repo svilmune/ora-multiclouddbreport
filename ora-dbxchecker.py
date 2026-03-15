@@ -151,6 +151,7 @@ log = logging.getLogger("ora-dbxchecker")
 # ---------------------------------------------------------------------------
 DATE_FORMAT = "%d-%b-%Y"
 MAX_WORKERS = 8
+VERSION = "2.2"
 
 GOOD_STATES = {"AVAILABLE", "READ_WRITE"}
 BAD_STATES = {"STOPPED", "TERMINATED", "FAILED"}
@@ -629,6 +630,14 @@ def _state_css_class(state: str) -> str:
     return "state-other"
 
 
+def _state_badge(state: str) -> str:
+    """Return an HTML pill badge for a lifecycle state value."""
+    css = _state_css_class(state)
+    icon = {"state-available": "✓", "state-stopped": "✗", "state-other": "●"}.get(css, "")
+    badge_cls = css.replace("state-", "badge badge-")
+    return f'<span class="{badge_cls}">{icon} {html.escape(state)}</span>'
+
+
 # ---------------------------------------------------------------------------
 # OCI Authentication
 # ---------------------------------------------------------------------------
@@ -636,7 +645,7 @@ def _state_css_class(state: str) -> str:
 def build_region_clients(config: dict, signer, region: str):
     """Create OCI clients pointed at a specific region."""
     region_config = {**config, "region": region}
-    kwargs = {"config": region_config, "retry_strategy": oci.retry.DEFAULT_RETRY_STRATEGY}
+    kwargs = {"config": region_config, "retry_strategy": oci.retry.DEFAULT_RETRY_STRATEGY, "timeout": 60}
     if signer:
         kwargs["signer"] = signer
     return (
@@ -649,8 +658,13 @@ def build_region_clients(config: dict, signer, region: str):
     )
 
 
+_VALID_AUTH_TYPES = {"config", "instance_principal", "resource_principal"}
+
+
 def build_oci_clients(profile: str, auth_type: str):
     """Return (config_dict, signer, db_client, network_client, identity_client, dns_client, tmc_client, mon_client)."""
+    if auth_type not in _VALID_AUTH_TYPES:
+        raise ValueError(f"--auth must be one of: {', '.join(sorted(_VALID_AUTH_TYPES))}")
     signer = None
 
     if auth_type == "instance_principal":
@@ -1043,7 +1057,10 @@ class ExadataCollector:
                     nodes = list(pool.map(_resolve_node, resp.data))
                 return nodes
         except oci.exceptions.ServiceError as e:
-            log.debug("list_db_nodes failed (%s), falling back to db-server path", e.message)
+            if e.status in (401, 403):
+                log.warning("Permission denied listing DB nodes for %s: %s", vm_cluster_id, e.message)
+            else:
+                log.debug("list_db_nodes failed (%s), falling back to db-server path", e.message)
 
         # Fallback: db-server → db-node → VNIC
         if not db_server_ids:
@@ -1318,8 +1335,7 @@ class ExadataCollector:
                     f"{nd.node_name}: {nd.open_mode}" for nd in node_details
                 )
 
-            # PDB-level encryption: use own kms_key_id if set, otherwise inherit from CDB
-            pdb_encryption = "OCI KMS" if getattr(p, "kms_key_id", None) else cdb_encryption
+            pdb_encryption = _pdb_encryption(p, cdb_encryption)
 
             pdbs.append(PDB(
                 name=_s(p.pdb_name),
@@ -1336,6 +1352,11 @@ class ExadataCollector:
 # Module-level DB Collection Helpers
 # (reused by Exascale, Base DB collectors and available for future collectors)
 # ---------------------------------------------------------------------------
+
+def _pdb_encryption(pdb_obj, cdb_encryption: str) -> str:
+    """Return encryption label for a PDB: own KMS key if set, otherwise inherit from CDB."""
+    return "OCI KMS" if getattr(pdb_obj, "kms_key_id", None) else cdb_encryption
+
 
 def _collect_pdbs_for(db_client, database_id: str, cdb_encryption: str = "N/A") -> list:
     """Collect pluggable databases for a given CDB database ID."""
@@ -1358,8 +1379,7 @@ def _collect_pdbs_for(db_client, database_id: str, cdb_encryption: str = "N/A") 
             node_open_modes = ", ".join(
                 f"{nd.node_name}: {nd.open_mode}" for nd in node_details
             )
-        # PDB-level encryption: use own kms_key_id if set, otherwise inherit from CDB
-        pdb_encryption = "OCI KMS" if getattr(p, "kms_key_id", None) else cdb_encryption
+        pdb_encryption = _pdb_encryption(p, cdb_encryption)
         pdbs.append(PDB(
             name=_s(p.pdb_name),
             lifecycle_state=_s(p.lifecycle_state),
@@ -2115,47 +2135,48 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
 # ---------------------------------------------------------------------------
 
 def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str | None, console: Console):
+                output_file: str | None, console: Console, tenancy_name: str = ""):
     """Render all collected database types using Rich tables, panels, and trees."""
-    target = console
-    if output_file:
-        target = Console(file=open(output_file, "w"), theme=THEME, force_terminal=False, width=120)
+    fout = open(output_file, "w") if output_file else None
+    try:
+        target = Console(file=fout, theme=THEME, force_terminal=False, width=120) if fout else console
 
-    now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
-    target.print(Panel(
-        f"[bold]Oracle Database Cloud Report[/bold]  —  {now}",
-        style="bold blue", expand=True,
-    ))
+        now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
+        tenancy_line = f"\nTenancy: {tenancy_name}" if tenancy_name else ""
+        target.print(Panel(
+            f"[bold]Oracle Database Cloud Report[/bold]  —  {now}{tenancy_line}",
+            style="bold blue", expand=True,
+        ))
 
-    # --- Exadata ---
-    if infras:
-        for infra in infras:
-            _render_infra_text(infra, target)
-    else:
-        target.print("[dim]No Exadata Cloud Infrastructure found.[/dim]")
+        # --- Exadata ---
+        if infras:
+            for infra in infras:
+                _render_infra_text(infra, target)
+        else:
+            target.print("[dim]No Exadata Cloud Infrastructure found.[/dim]")
 
-    # --- Exascale ---
-    if exascale_vaults:
-        for vault in exascale_vaults:
-            _render_exascale_vault_text(vault, target)
-    else:
-        target.print("[dim]No Exascale storage vaults found.[/dim]")
+        # --- Exascale ---
+        if exascale_vaults:
+            for vault in exascale_vaults:
+                _render_exascale_vault_text(vault, target)
+        else:
+            target.print("[dim]No Exascale storage vaults found.[/dim]")
 
-    # --- Autonomous DB ---
-    if avm_clusters or adb_serverless:
-        _render_adb_text(avm_clusters, adb_serverless, target)
-    else:
-        target.print("[dim]No Autonomous Databases found.[/dim]")
+        # --- Autonomous DB ---
+        if avm_clusters or adb_serverless:
+            _render_adb_text(avm_clusters, adb_serverless, target)
+        else:
+            target.print("[dim]No Autonomous Databases found.[/dim]")
 
-    # --- Base Database ---
-    if base_systems:
-        for system in base_systems:
-            _render_base_db_text(system, target)
-    else:
-        target.print("[dim]No Base Database systems found.[/dim]")
-
-    if output_file:
-        target.file.close()
+        # --- Base Database ---
+        if base_systems:
+            for system in base_systems:
+                _render_base_db_text(system, target)
+        else:
+            target.print("[dim]No Base Database systems found.[/dim]")
+    finally:
+        if fout:
+            fout.close()
 
 
 def _render_exascale_vault_text(vault: ExascaleStorageVault, console: Console):
@@ -2751,26 +2772,24 @@ def _render_exascale_html(vaults: list, buf: io.StringIO):
     buf.write('  <div class="section">\n')
     buf.write('    <h2>Exascale Database Service</h2>\n')
     for vault in vaults:
-        state_cls = _state_css_class(vault.lifecycle_state)
         buf.write('  <div class="sub-section">\n')
         buf.write(f'    <h3>Exascale Storage Vault: {html.escape(vault.name)}</h3>\n')
         buf.write('    <table>\n')
         buf.write(_html_row("Compartment", vault.compartment_name or vault.compartment_id))
         buf.write(_html_row("Availability Domain", vault.availability_domain))
         buf.write(f'          <tr><td class="label">State</td>'
-                  f'<td class="{state_cls}">{html.escape(vault.lifecycle_state)}</td></tr>\n')
+                  f'<td>{_state_badge(vault.lifecycle_state)}</td></tr>\n')
         buf.write(_html_row("Total Storage (GB)", vault.total_storage_gb))
         buf.write(_html_row("Free Storage (GB)", vault.free_storage_gb))
         buf.write(_html_row("VM Cluster Count", vault.vm_cluster_count))
         buf.write(_html_row("Created", vault.time_created))
         buf.write('    </table>\n')
         for cluster in vault.vm_clusters:
-            c_state_cls = _state_css_class(cluster.lifecycle_state)
             buf.write('    <div class="sub-section">\n')
             buf.write(f'      <h4>Exascale VM Cluster: {html.escape(cluster.name)}</h4>\n')
             buf.write('      <table>\n')
             buf.write(f'          <tr><td class="label">State</td>'
-                      f'<td class="{c_state_cls}">{html.escape(cluster.lifecycle_state)}</td></tr>\n')
+                      f'<td>{_state_badge(cluster.lifecycle_state)}</td></tr>\n')
             buf.write(_html_row("GI Version", cluster.gi_version))
             buf.write(_html_row("System Version", cluster.system_version))
             buf.write(_html_row("OCPUs", cluster.cpu_core_count))
@@ -2786,13 +2805,12 @@ def _render_exascale_html(vaults: list, buf: io.StringIO):
                     buf.write(f'        <summary><b>DB Home:</b> {html.escape(home.name)} '
                               f'(Version: {html.escape(home.db_version)})</summary>\n')
                     for db in home.databases:
-                        db_class = _state_css_class(db.lifecycle_state)
                         buf.write('        <table>\n')
                         buf.write(_html_row("Database", db.name))
                         if db.db_unique_name != db.name and db.db_unique_name != "N/A":
                             buf.write(_html_row("DB Unique Name", db.db_unique_name))
                         buf.write(f'          <tr><td class="label">Status</td>'
-                                  f'<td class="{db_class}">{html.escape(db.lifecycle_state)}</td></tr>\n')
+                                  f'<td>{_state_badge(db.lifecycle_state)}</td></tr>\n')
                         buf.write(_html_row("Character Set", db.character_set))
                         buf.write(_html_row("Encryption", db.encryption))
                         buf.write('        </table>\n')
@@ -2811,20 +2829,19 @@ def _html_conn_details(conn: dict, buf: io.StringIO, indent: str, label: str = "
     buf.write(f'{indent}  <summary>{html.escape(label)}</summary>\n')
     for k, v in conn.items():
         v_esc = html.escape(str(v))
-        v_attr = json.dumps(str(v))          # Safe for use as a quoted HTML attribute value
+        v_attr = html.escape(str(v))
         buf.write(f'{indent}  <div class="conn-string"><span><b>{html.escape(k)}</b>: {v_esc}</span>'
-                  f'<button class="copy-btn" data-conn={v_attr} onclick="copyConn(this)">Copy</button></div>\n')
+                  f'<button class="copy-btn" data-conn="{v_attr}" onclick="copyConn(this)">Copy</button></div>\n')
     buf.write(f'{indent}</details>\n')
 
 
 def _render_adb_card_html(db: "AutonomousDB", buf: io.StringIO, indent: str = "    "):
     """Write a full-detail ADB card (shared by dedicated and serverless sections)."""
-    db_cls = _state_css_class(db.lifecycle_state)
     buf.write(f'{indent}<div class="sub-section">\n')
     buf.write(f'{indent}  <h4>Autonomous Database: {html.escape(db.name)}</h4>\n')
     buf.write(f'{indent}  <table>\n')
     buf.write(f'{indent}    <tr><td class="label">State</td>'
-              f'<td class="{db_cls}">{html.escape(db.lifecycle_state)}</td></tr>\n')
+              f'<td>{_state_badge(db.lifecycle_state)}</td></tr>\n')
     if not db.is_dedicated:
         buf.write(_html_row("Compartment", db.compartment_name or db.compartment_id, indent=indent + "  "))
     buf.write(_html_row("DB Name", db.db_name, indent=indent + "  "))
@@ -2877,12 +2894,11 @@ def _render_adb_html(avm_clusters: list, adb_serverless: list, buf: io.StringIO)
     if avm_clusters:
         buf.write('    <h3>Dedicated (AVM Cluster &#8594; Container &#8594; ADB)</h3>\n')
         for avm in avm_clusters:
-            state_cls = _state_css_class(avm.lifecycle_state)
             buf.write('    <div class="sub-section">\n')
             buf.write(f'      <h4>AVM Cluster: {html.escape(avm.name)}</h4>\n')
             buf.write('      <table>\n')
             buf.write(f'          <tr><td class="label">State</td>'
-                      f'<td class="{state_cls}">{html.escape(avm.lifecycle_state)}</td></tr>\n')
+                      f'<td>{_state_badge(avm.lifecycle_state)}</td></tr>\n')
             buf.write(_html_row("Compartment", avm.compartment_name or avm.compartment_id))
             buf.write(_html_row("OCPUs", avm.cpu_core_count))
             buf.write(_html_row("Available CPUs", avm.available_cpus))
@@ -2890,12 +2906,11 @@ def _render_adb_html(avm_clusters: list, adb_serverless: list, buf: io.StringIO)
             buf.write(_html_row("Created", avm.time_created))
             buf.write('      </table>\n')
             for container in avm.containers:
-                c_state_cls = _state_css_class(container.lifecycle_state)
                 buf.write('      <div class="sub-section">\n')
                 buf.write(f'        <h4>Container DB: {html.escape(container.name)}</h4>\n')
                 buf.write('        <table>\n')
                 buf.write(f'          <tr><td class="label">State</td>'
-                          f'<td class="{c_state_cls}">{html.escape(container.lifecycle_state)}</td></tr>\n')
+                          f'<td>{_state_badge(container.lifecycle_state)}</td></tr>\n')
                 buf.write(_html_row("DB Version", container.db_version))
                 buf.write(_html_row("Compute Model", container.compute_model))
                 buf.write(_html_row("Total CPUs", container.total_cpus))
@@ -2921,7 +2936,6 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
     buf.write('  <div class="section">\n')
     buf.write('    <h2>Base Database Service (DB Systems)</h2>\n')
     for system in base_systems:
-        state_cls = _state_css_class(system.lifecycle_state)
         buf.write('    <div class="sub-section">\n')
         buf.write(f'      <h3>DB System: {html.escape(system.name)}</h3>\n')
         buf.write('      <table>\n')
@@ -2929,7 +2943,7 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
         buf.write(_html_row("Shape", system.shape))
         buf.write(_html_row("Availability Domain", system.availability_domain))
         buf.write(f'          <tr><td class="label">State</td>'
-                  f'<td class="{state_cls}">{html.escape(system.lifecycle_state)}</td></tr>\n')
+                  f'<td>{_state_badge(system.lifecycle_state)}</td></tr>\n')
         buf.write(_html_row("CPU Cores", system.cpu_core_count))
         buf.write(_html_row("Memory (GB)", system.memory_size_in_gbs))
         buf.write(_html_row("Nodes", system.node_count))
@@ -2973,11 +2987,10 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
                       '<td class="label">Backup IP</td>'
                       '</tr>\n')
             for node in system.db_nodes:
-                n_cls = _state_css_class(node.lifecycle_state)
                 buf.write(
                     f'          <tr>'
                     f'<td>{html.escape(node.hostname)}</td>'
-                    f'<td class="{n_cls}">{html.escape(node.lifecycle_state)}</td>'
+                    f'<td>{_state_badge(node.lifecycle_state)}</td>'
                     f'<td>{html.escape(node.fault_domain)}</td>'
                     f'<td>{html.escape(node.cpu_core_count)}</td>'
                     f'<td>{html.escape(node.memory_size_in_gbs)}</td>'
@@ -3018,11 +3031,10 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
                       '<td class="label">State</td><td class="label">Started</td>'
                       '<td class="label">Ended</td></tr>\n')
             for h in system.patch_history:
-                h_cls = _state_css_class(h.lifecycle_state)
                 buf.write(
                     f'          <tr>'
                     f'<td>{html.escape(h.description)}</td><td>{html.escape(h.action)}</td>'
-                    f'<td class="{h_cls}">{html.escape(h.lifecycle_state)}</td>'
+                    f'<td>{_state_badge(h.lifecycle_state)}</td>'
                     f'<td>{html.escape(h.time_started)}</td><td>{html.escape(h.time_ended)}</td>'
                     f'</tr>\n'
                 )
@@ -3057,11 +3069,10 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
                       '<td class="label">Action</td><td class="label">State</td>'
                       '<td class="label">Started</td><td class="label">Ended</td></tr>\n')
             for uh in system.upgrade_history:
-                uh_cls = _state_css_class(uh.lifecycle_state)
                 buf.write(
                     f'          <tr>'
                     f'<td>{html.escape(uh.action)}</td>'
-                    f'<td class="{uh_cls}">{html.escape(uh.lifecycle_state)}</td>'
+                    f'<td>{_state_badge(uh.lifecycle_state)}</td>'
                     f'<td>{html.escape(uh.time_started)}</td><td>{html.escape(uh.time_ended)}</td>'
                     f'</tr>\n'
                 )
@@ -3076,13 +3087,12 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
                 buf.write(f'        <summary><b>DB Home:</b> {html.escape(home.name)} '
                           f'(Version: {html.escape(home.db_version)})</summary>\n')
                 for db in home.databases:
-                    db_class = _state_css_class(db.lifecycle_state)
                     buf.write('        <table>\n')
                     buf.write(_html_row("Database", db.name))
                     if db.db_unique_name != db.name and db.db_unique_name != "N/A":
                         buf.write(_html_row("DB Unique Name", db.db_unique_name))
                     buf.write(f'          <tr><td class="label">Status</td>'
-                              f'<td class="{db_class}">{html.escape(db.lifecycle_state)}</td></tr>\n')
+                              f'<td>{_state_badge(db.lifecycle_state)}</td></tr>\n')
                     buf.write(_html_row("Character Set", db.character_set))
                     # Data Guard
                     if db.dg_role != "None" and db.dg_role != "N/A":
@@ -3106,15 +3116,13 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
                     _html_conn_details(db.connection_strings, buf, "        ")
                     # PDB details
                     for pdb in db.pdbs:
-                        pdb_cls = _state_css_class(pdb.lifecycle_state)
-                        pdb_mode_cls = _state_css_class(pdb.open_mode)
                         buf.write('        <div class="sub-section">\n')
                         buf.write(f'          <h4>PDB: {html.escape(pdb.name)}</h4>\n')
                         buf.write('          <table>\n')
                         buf.write(f'            <tr><td class="label">PDB State</td>'
-                                  f'<td class="{pdb_cls}">{html.escape(pdb.lifecycle_state)}</td></tr>\n')
+                                  f'<td>{_state_badge(pdb.lifecycle_state)}</td></tr>\n')
                         buf.write(f'            <tr><td class="label">Open Mode</td>'
-                                  f'<td class="{pdb_mode_cls}">{html.escape(pdb.open_mode)}</td></tr>\n')
+                                  f'<td>{_state_badge(pdb.open_mode)}</td></tr>\n')
                         buf.write(_html_row("Restricted", pdb.is_restricted, indent="            "))
                         if pdb.node_open_modes != "N/A":
                             buf.write(_html_row("Node Open Modes", pdb.node_open_modes, indent="            "))
@@ -3129,12 +3137,14 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
 
 
 def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str | None):
+                output_file: str | None, tenancy_name: str = ""):
     buf = io.StringIO()
     _emit_html_header(buf)
 
     now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
     buf.write(f'  <h1>Oracle Database Cloud Report</h1>\n')
+    if tenancy_name:
+        buf.write(f'  <p class="report-tenancy">Tenancy: {html.escape(tenancy_name)}</p>\n')
     buf.write(f'  <p class="report-meta">Generated: {html.escape(now)}</p>\n')
 
     # Collect distinct regions in insertion order
@@ -3194,6 +3204,17 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
         if multi_region:
             buf.write('  </div>\n')
 
+    try:
+        script_mtime = os.path.getmtime(__file__)
+        script_date = datetime.fromtimestamp(script_mtime).strftime("%d-%b-%Y")
+    except Exception:
+        script_date = "N/A"
+    buf.write(
+        f'  <div class="report-footer">\n'
+        f'    <span>Version {html.escape(VERSION)}</span>\n'
+        f'    <span>Script last updated: {html.escape(script_date)}</span>\n'
+        f'  </div>\n'
+    )
     _emit_html_footer(buf)
 
     content = buf.getvalue()
@@ -3341,13 +3362,11 @@ def _render_infra_html(infra: ExadataInfrastructure, buf: io.StringIO):
 
 
 def _render_vm_cluster_html(vm: VMCluster, buf: io.StringIO):
-    state_class = _state_css_class(vm.lifecycle_state)
-
     buf.write(f'  <div class="section" id="vm-{html.escape(vm.vm_cluster_id)}">\n')
     buf.write(f'    <h2>Cloud VM Cluster: {html.escape(vm.name)}</h2>\n')
     buf.write('    <table>\n')
     buf.write(_html_row("Version", vm.system_version))
-    buf.write(f'          <tr><td class="label">Cluster State</td><td class="{state_class}">{html.escape(vm.lifecycle_state)}</td></tr>\n')
+    buf.write(f'          <tr><td class="label">Cluster State</td><td>{_state_badge(vm.lifecycle_state)}</td></tr>\n')
     buf.write(_html_row("OCPUs", vm.cpu_core_count))
     buf.write(_html_row("Memory", f"{vm.memory_gb} GB"))
     buf.write(_html_row("Node Count", vm.node_count))
@@ -3399,12 +3418,11 @@ def _render_vm_cluster_html(vm: VMCluster, buf: io.StringIO):
     if vm.db_nodes:
         buf.write('      <div class="node-cards">\n')
         for n in vm.db_nodes:
-            state_cls = _state_css_class(n.lifecycle_state)
             buf.write(
                 f'        <div class="node-card">\n'
                 f'          <div class="node-card-header">'
                 f'<span class="node-hostname">{html.escape(n.hostname)}</span>'
-                f'<span class="{state_cls}">{html.escape(n.lifecycle_state)}</span>'
+                f'{_state_badge(n.lifecycle_state)}'
                 f'</div>\n'
                 f'          <div class="node-card-grid">\n'
                 f'            <div class="node-kv"><span class="node-k">CPUs</span><span class="node-v">{html.escape(n.cpu_core_count)}</span></div>\n'
@@ -3429,12 +3447,11 @@ def _render_vm_cluster_html(vm: VMCluster, buf: io.StringIO):
             buf.write(f'      <details open>\n')
             buf.write(f'        <summary><b>DB Home:</b> {html.escape(home.name)} (Version: {html.escape(home.db_version)})</summary>\n')
             for db in home.databases:
-                db_class = _state_css_class(db.lifecycle_state)
                 buf.write('        <table>\n')
                 buf.write(_html_row("Database", db.name))
                 if db.db_unique_name != db.name and db.db_unique_name != "N/A":
                     buf.write(_html_row("DB Unique Name", db.db_unique_name))
-                buf.write(f'          <tr><td class="label">Status</td><td class="{db_class}">{html.escape(db.lifecycle_state)}</td></tr>\n')
+                buf.write(f'          <tr><td class="label">Status</td><td>{_state_badge(db.lifecycle_state)}</td></tr>\n')
                 buf.write(_html_row("Character Set", db.character_set))
                 # Data Guard
                 if db.dg_role != "None" and db.dg_role != "N/A":
@@ -3462,21 +3479,19 @@ def _render_vm_cluster_html(vm: VMCluster, buf: io.StringIO):
                 if db.connection_strings:
                     for k, v in db.connection_strings.items():
                         v_esc = html.escape(str(v))
-                        v_attr = json.dumps(str(v))
+                        v_attr = html.escape(str(v))
                         buf.write(f'<div class="conn-string"><span><b>{html.escape(k)}</b>: {v_esc}</span>'
-                                  f'<button class="copy-btn" data-conn={v_attr} onclick="copyConn(this)">Copy</button></div>')
+                                  f'<button class="copy-btn" data-conn="{v_attr}" onclick="copyConn(this)">Copy</button></div>')
                 else:
                     buf.write('N/A')
                 buf.write('</td></tr>\n')
                 buf.write('        </table>\n')
 
                 for pdb in db.pdbs:
-                    pdb_class = _state_css_class(pdb.lifecycle_state)
-                    pdb_mode_class = _state_css_class(pdb.open_mode)
                     buf.write('        <table>\n')
                     buf.write(_html_row("PDB", pdb.name))
-                    buf.write(f'          <tr><td class="label">PDB State</td><td class="{pdb_class}">{html.escape(pdb.lifecycle_state)}</td></tr>\n')
-                    buf.write(f'          <tr><td class="label">Open Mode</td><td class="{pdb_mode_class}">{html.escape(pdb.open_mode)}</td></tr>\n')
+                    buf.write(f'          <tr><td class="label">PDB State</td><td>{_state_badge(pdb.lifecycle_state)}</td></tr>\n')
+                    buf.write(f'          <tr><td class="label">Open Mode</td><td>{_state_badge(pdb.open_mode)}</td></tr>\n')
                     buf.write(_html_row("Restricted", pdb.is_restricted))
                     if pdb.node_open_modes != "N/A":
                         buf.write(_html_row("Node Open Modes", pdb.node_open_modes))
@@ -3485,9 +3500,9 @@ def _render_vm_cluster_html(vm: VMCluster, buf: io.StringIO):
                     if pdb.connection_strings:
                         for k, v in pdb.connection_strings.items():
                             v_esc = html.escape(str(v))
-                            v_attr = json.dumps(str(v))
+                            v_attr = html.escape(str(v))
                             buf.write(f'<div class="conn-string"><span><b>{html.escape(k)}</b>: {v_esc}</span>'
-                                      f'<button class="copy-btn" data-conn={v_attr} onclick="copyConn(this)">Copy</button></div>')
+                                      f'<button class="copy-btn" data-conn="{v_attr}" onclick="copyConn(this)">Copy</button></div>')
                     else:
                         buf.write('N/A')
                     buf.write('</td></tr>\n')
@@ -3507,65 +3522,114 @@ def _emit_html_header(buf: io.StringIO):
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Oracle Database Cloud Report</title>
 <style>
+  :root {
+    --primary: #2563eb;
+    --primary-light: #dbeafe;
+    --primary-border: #93c5fd;
+    --teal: #0d9488;
+    --teal-light: #ccfbf1;
+    --teal-border: #5eead4;
+    --orange: #c2410c;
+    --orange-light: #ffedd5;
+    --orange-border: #fdba74;
+    --amber: #92400e;
+    --amber-light: #fef3c7;
+    --amber-border: #fcd34d;
+    --surface: #f8fafc;
+    --border: #e2e8f0;
+    --text: #1e293b;
+    --muted: #64748b;
+    --faint: #94a3b8;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #ffffff; color: #334155; line-height: 1.6; padding: 24px; }
-  .report-container { max-width: 1100px; margin: 0 auto; }
-  h1 { color: #0f172a; border-bottom: 3px solid #6366f1; padding-bottom: 10px; margin-bottom: 20px; font-size: 1.6em; }
-  h2 { color: #1e293b; border-bottom: 2px solid #a5b4fc; padding-bottom: 6px; margin: 25px 0 12px 0; font-size: 1.3em; }
-  h3 { color: #334155; margin: 18px 0 8px 0; font-size: 1.1em; }
-  h4 { color: #64748b; margin: 12px 0 6px 0; font-size: 1em; }
-  .section { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 20px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.04), 0 1px 2px rgba(0,0,0,0.02); }
-  .sub-section { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 14px; margin: 10px 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #ffffff; color: var(--text); line-height: 1.6; padding-top: 52px; }
+  /* Sticky navigation bar */
+  #report-nav { position: fixed; top: 0; left: 0; right: 0; height: 44px; background: #fff; border-bottom: 1px solid var(--border); display: flex; align-items: center; padding: 0 16px; gap: 4px; z-index: 100; overflow-x: auto; white-space: nowrap; box-shadow: 0 1px 4px rgba(0,0,0,0.06); }
+  #report-nav-title { font-weight: 700; color: var(--primary); font-size: .85em; margin-right: 12px; flex-shrink: 0; letter-spacing: -.01em; }
+  .nav-link { color: var(--muted); font-size: .78em; text-decoration: none; padding: 3px 8px; border-radius: 4px; flex-shrink: 0; transition: background .1s, color .1s; }
+  .nav-link:hover { background: var(--primary-light); color: var(--primary); text-decoration: none; }
+  .nav-controls { margin-left: auto; display: flex; gap: 6px; flex-shrink: 0; padding-left: 12px; border-left: 1px solid var(--border); }
+  .nav-btn { background: none; border: 1px solid var(--border); border-radius: 4px; padding: 2px 10px; font-size: .75em; cursor: pointer; color: var(--muted); transition: border-color .1s, color .1s; }
+  .nav-btn:hover { border-color: var(--primary); color: var(--primary); }
+  /* Layout */
+  .report-container { max-width: 1200px; margin: 0 auto; padding: 20px 24px; }
+  h1 { color: #0f172a; border-bottom: 3px solid var(--primary); padding-bottom: 10px; margin-bottom: 18px; font-size: 1.6em; }
+  h2 { color: var(--text); border-bottom: 2px solid var(--primary-border); padding-bottom: 6px; margin: 22px 0 12px 0; font-size: 1.3em; }
+  h3 { color: #334155; margin: 16px 0 8px 0; font-size: 1.1em; }
+  h4 { color: var(--muted); margin: 12px 0 6px 0; font-size: 1em; }
+  .section { background: #fff; border: 1px solid var(--border); border-top: 3px solid var(--primary); border-radius: 8px; padding: 20px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.05), 0 4px 12px rgba(0,0,0,0.02); }
+  .section > h2:first-child { margin-top: 0; }
+  .sub-section { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 14px; margin: 10px 0; }
+  /* Tables */
   table { width: 100%; border-collapse: collapse; margin: 8px 0; }
   table td { padding: 6px 12px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
-  table tr:nth-child(even) { background: #f8fafc; }
+  table tr:nth-child(even) { background: var(--surface); }
+  table tr:hover { background: #eff6ff; }
   td.label { font-weight: 600; color: #475569; white-space: nowrap; width: 220px; }
-  .state-available { color: #16a34a; font-weight: 700; }
-  .state-stopped { color: #dc2626; font-weight: 700; }
-  .state-other { color: #d97706; font-weight: 700; }
-  .warning { background: #fffbeb; border: 1px solid #fcd34d; border-radius: 4px; color: #92400e; font-weight: 600; padding: 8px 14px; margin: 10px 0; }
-  .node-detail { display: inline-block; background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 4px; padding: 3px 8px; margin: 2px 4px 2px 0; font-size: 0.92em; color: #0c4a6e; }
-  .conn-string { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 0.85em; word-break: break-all; background: #f8fafc; border: 1px solid #e2e8f0; padding: 3px 6px; border-radius: 3px; display: flex; align-items: flex-start; gap: 6px; margin: 2px 0; }
+  /* State badges (pill-shaped, colour-blind friendly) */
+  .badge { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; font-size: .85em; padding: 2px 10px; border-radius: 999px; border: 1px solid transparent; line-height: 1.6; }
+  .badge-available { color: var(--teal); background: var(--teal-light); border-color: var(--teal-border); }
+  .badge-stopped { color: var(--orange); background: var(--orange-light); border-color: var(--orange-border); }
+  .badge-other { color: var(--amber); background: var(--amber-light); border-color: var(--amber-border); }
+  /* Legacy state classes used for inline/capacity contexts */
+  .state-available { color: var(--teal); font-weight: 700; }
+  .state-stopped { color: var(--orange); font-weight: 700; }
+  .state-other { color: var(--amber); font-weight: 700; }
+  /* Misc */
+  .warning { background: var(--amber-light); border: 1px solid var(--amber-border); border-radius: 4px; color: var(--amber); font-weight: 600; padding: 8px 14px; margin: 10px 0; }
+  .node-detail { display: inline-block; background: #eff6ff; border: 1px solid var(--primary-border); border-radius: 4px; padding: 3px 8px; margin: 2px 4px 2px 0; font-size: .92em; color: var(--primary); }
+  .conn-string { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: .85em; word-break: break-all; background: var(--surface); border: 1px solid var(--border); padding: 3px 6px; border-radius: 3px; display: flex; align-items: flex-start; gap: 6px; margin: 2px 0; }
   .conn-string span { flex: 1; }
-  .copy-btn { flex-shrink: 0; background: none; border: 1px solid #cbd5e1; border-radius: 3px; padding: 1px 6px; font-size: 0.78em; cursor: pointer; color: #64748b; line-height: 1.6; }
-  .copy-btn:hover { background: #e0e7ff; border-color: #6366f1; color: #4338ca; }
-  .copy-btn.copied { background: #dcfce7; border-color: #16a34a; color: #15803d; }
-  .report-meta { color: #94a3b8; font-size: 0.9em; margin-bottom: 15px; }
+  .copy-btn { flex-shrink: 0; background: none; border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; font-size: .78em; cursor: pointer; color: var(--muted); line-height: 1.6; transition: all .12s; }
+  .copy-btn:hover { background: var(--primary-light); border-color: var(--primary); color: var(--primary); }
+  .copy-btn.copied { background: var(--teal-light); border-color: var(--teal-border); color: var(--teal); }
+  .report-tenancy { font-size: 1.05em; font-weight: 600; color: var(--primary); background: var(--primary-light); border: 1px solid var(--primary-border); border-radius: 6px; padding: 6px 14px; display: inline-block; margin-bottom: 8px; }
+  .report-meta { color: var(--faint); font-size: .9em; margin-bottom: 15px; }
+  .report-footer { border-top: 1px solid var(--border); margin-top: 30px; padding-top: 12px; color: var(--faint); font-size: .82em; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
   details { margin: 8px 0; }
-  summary { cursor: pointer; font-size: 1em; padding: 6px 0; color: #4338ca; font-weight: 500; }
-  summary:hover { color: #6366f1; }
-  a { color: #4f46e5; text-decoration: none; }
-  a:hover { color: #6366f1; text-decoration: underline; }
-  @media (max-width: 768px) { td.label { width: auto; display: block; } table td { display: block; width: 100%; } }
+  summary { cursor: pointer; font-size: 1em; padding: 6px 0; color: var(--primary); font-weight: 500; }
+  summary:hover { color: #1d4ed8; }
+  a { color: var(--primary); text-decoration: none; }
+  a:hover { color: #1d4ed8; text-decoration: underline; }
+  @media (max-width: 768px) { body { padding-top: 0; } #report-nav { display: none; } td.label { width: auto; display: block; } table td { display: block; width: 100%; } }
   /* Topology diagram */
   .topo-root { display: flex; flex-direction: column; gap: 16px; }
-  .topo-infra { border: 2px solid #c7d2fe; border-radius: 8px; padding: 14px 16px; background: #f8fafc; }
-  .topo-infra-header { font-weight: 700; font-size: 1.05em; color: #1e3a5f; margin-bottom: 10px; }
-  .topo-infra-meta { font-weight: 400; font-size: 0.85em; color: #64748b; margin-left: 10px; }
-  .topo-clusters-label { font-size: .72em; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: #64748b; margin-bottom: 6px; }
+  .topo-infra { border: 2px solid var(--primary-border); border-radius: 8px; padding: 14px 16px; background: var(--surface); }
+  .topo-infra-header { font-weight: 700; font-size: 1.05em; color: var(--text); margin-bottom: 10px; }
+  .topo-infra-meta { font-weight: 400; font-size: .85em; color: var(--muted); margin-left: 10px; }
+  .topo-clusters-label { font-size: .72em; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-bottom: 6px; }
   .topo-clusters { display: flex; flex-wrap: wrap; gap: 12px; }
-  .topo-cluster { border: 1.5px solid #94a3b8; border-radius: 6px; padding: 10px 14px; background: #fff; min-width: 200px; text-decoration: none; color: inherit; transition: box-shadow .15s, border-color .15s; display: block; }
-  .topo-cluster:hover { box-shadow: 0 2px 10px rgba(99,102,241,0.18); border-color: #6366f1; }
-  .topo-cluster-name { font-weight: 700; font-size: .95em; color: #1e293b; margin-bottom: 4px; }
-  .topo-cluster-state { font-size: .82em; margin-bottom: 6px; }
+  .topo-cluster { border: 1.5px solid var(--border); border-radius: 6px; padding: 10px 14px; background: #fff; min-width: 200px; text-decoration: none; color: inherit; transition: box-shadow .15s, border-color .15s; display: block; }
+  .topo-cluster:hover { box-shadow: 0 2px 12px rgba(37,99,235,0.15); border-color: var(--primary); text-decoration: none; }
+  .topo-cluster-name { font-weight: 700; font-size: .95em; color: var(--text); margin-bottom: 4px; }
+  .topo-cluster-state { font-size: .82em; margin-bottom: 6px; font-weight: 600; }
   .topo-cluster-stats { font-size: .82em; color: #475569; margin-bottom: 8px; border-bottom: 1px solid #f1f5f9; padding-bottom: 6px; }
   .topo-subnet { font-size: .80em; margin-bottom: 6px; }
-  .topo-subnet-label { display: inline-block; font-size: .72em; font-weight: 700; color: #fff; background: #6366f1; border-radius: 3px; padding: 1px 5px; margin-bottom: 3px; text-transform: uppercase; letter-spacing: .04em; }
-  .topo-subnet-name { color: #1e293b; display: block; word-break: break-word; }
-  .topo-subnet-cidr { font-family: "SFMono-Regular", Consolas, monospace; font-size: .85em; color: #4338ca; display: block; }
-  .topo-db-badge { display: inline-block; margin-top: 8px; font-size: .78em; background: #e0f2fe; color: #0369a1; border-radius: 4px; padding: 2px 7px; }
+  .topo-subnet-label { display: inline-block; font-size: .72em; font-weight: 700; color: #fff; background: var(--primary); border-radius: 3px; padding: 1px 5px; margin-bottom: 3px; text-transform: uppercase; letter-spacing: .04em; }
+  .topo-subnet-name { color: var(--text); display: block; word-break: break-word; }
+  .topo-subnet-cidr { font-family: "SFMono-Regular", Consolas, monospace; font-size: .85em; color: var(--primary); display: block; }
+  .topo-db-badge { display: inline-block; margin-top: 8px; font-size: .78em; background: var(--primary-light); color: var(--primary); border-radius: 4px; padding: 2px 7px; }
   .node-cards { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
-  .node-card { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 14px; min-width: 240px; flex: 1 1 240px; background: #f8fafc; }
-  .node-card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid #e2e8f0; gap: 8px; }
-  .node-hostname { font-weight: 700; font-size: .95em; color: #1e293b; word-break: break-all; }
+  .node-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; min-width: 240px; flex: 1 1 240px; background: var(--surface); }
+  .node-card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border); gap: 8px; }
+  .node-hostname { font-weight: 700; font-size: .95em; color: var(--text); word-break: break-all; }
   .node-card-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 14px; }
   .node-kv { display: flex; flex-direction: column; }
-  .node-k { font-size: .70em; font-weight: 600; color: #64748b; text-transform: uppercase; letter-spacing: .04em; }
-  .node-v { font-size: .88em; color: #1e293b; word-break: break-all; }
-  .region-section { border-left: 4px solid #6366f1; padding-left: 16px; margin: 30px 0; }
-  .region-heading { color: #4338ca; border-bottom: 2px solid #6366f1; padding-bottom: 6px; margin: 0 0 16px 0; font-size: 1.4em; }
-  .metrics-section { background: #faf5ff; border: 1px solid #d8b4fe; border-radius: 6px; padding: 12px 16px; margin: 10px 0; }
-  .metrics-section h3 { color: #6b21a8; margin: 0 0 8px 0; font-size: 1em; }
+  .node-k { font-size: .70em; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .node-v { font-size: .88em; color: var(--text); word-break: break-all; }
+  .region-section { border-left: 4px solid var(--primary); padding-left: 16px; margin: 30px 0; }
+  .region-heading { color: var(--primary); border-bottom: 2px solid var(--primary-border); padding-bottom: 6px; margin: 0 0 16px 0; font-size: 1.4em; }
+  .metrics-section { background: var(--primary-light); border: 1px solid var(--primary-border); border-radius: 6px; padding: 12px 16px; margin: 10px 0; }
+  .metrics-section h3 { color: var(--primary); margin: 0 0 8px 0; font-size: 1em; }
+  /* Print styles */
+  @media print {
+    body { padding-top: 0; }
+    #report-nav { display: none; }
+    .section { break-inside: avoid; box-shadow: none; border-top: 2px solid var(--primary); }
+    details { display: block !important; }
+    details > * { display: block !important; }
+    .copy-btn { display: none; }
+  }
 </style>
 <script>
 function copyConn(btn) {
@@ -3576,9 +3640,34 @@ function copyConn(btn) {
     setTimeout(function() { btn.textContent = "Copy"; btn.classList.remove("copied"); }, 1500);
   });
 }
+function toggleAll(open) {
+  document.querySelectorAll('details').forEach(function(d) { d.open = open; });
+}
+document.addEventListener('DOMContentLoaded', function() {
+  var nav = document.getElementById('report-nav');
+  var ctrl = document.querySelector('.nav-controls');
+  var i = 0;
+  document.querySelectorAll('.section > h2, .region-heading').forEach(function(h) {
+    if (!h.id) { h.id = 'nav-s' + (i++); }
+    var a = document.createElement('a');
+    a.className = 'nav-link';
+    a.href = '#' + h.id;
+    var txt = h.textContent.trim();
+    a.textContent = txt.length > 34 ? txt.slice(0, 32) + '\u2026' : txt;
+    a.title = txt;
+    nav.insertBefore(a, ctrl);
+  });
+});
 </script>
 </head>
 <body>
+<nav id="report-nav">
+  <span id="report-nav-title">Oracle DB Cloud</span>
+  <div class="nav-controls">
+    <button class="nav-btn" onclick="toggleAll(true)">Expand all</button>
+    <button class="nav-btn" onclick="toggleAll(false)">Collapse all</button>
+  </div>
+</nav>
 <div class="report-container">
 """)
 
@@ -3591,22 +3680,31 @@ def _emit_html_footer(buf: io.StringIO):
 # ---------------------------------------------------------------------------
 
 def render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-               output_file: str | None):
-    if output_file:
-        fh = open(output_file, "w", newline="", encoding="utf-8")
-    else:
-        fh = sys.stdout
+               output_file: str | None, tenancy_name: str = ""):
+    fh = open(output_file, "w", newline="", encoding="utf-8") if output_file else sys.stdout
+    try:
+        _render_csv_body(fh, infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, tenancy_name)
+    finally:
+        if output_file:
+            fh.close()
 
+
+def _render_csv_body(fh, infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, tenancy_name):
     writer = csv.writer(fh, quoting=csv.QUOTE_ALL)
 
     # Header comments
     now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
-    for line in [
+    header_lines = [
         f"# Exadata Cloud Deployment Report - CSV Export",
         f"# Generated: {now}",
+    ]
+    if tenancy_name:
+        header_lines.append(f"# Tenancy: {tenancy_name}")
+    header_lines += [
         "# RecordType column identifies the row type.",
         "# INFRA / NOTE / CAPACITY / MAINTENANCE / VM_CLUSTER / VM_UPDATE / DB_NODE / DB_HOME / DATABASE / PDB",
-    ]:
+    ]
+    for line in header_lines:
         fh.write(line + "\n")
 
     writer.writerow(["RecordType", "Col1", "Col2", "Col3", "Col4", "Col5",
@@ -3695,9 +3793,6 @@ def render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
                                           pdb.node_open_modes, pdb.encryption,
                                           pdb_conn_json])
 
-    if output_file:
-        fh.close()
-
 # ---------------------------------------------------------------------------
 # JSON Renderer
 # ---------------------------------------------------------------------------
@@ -3709,9 +3804,13 @@ def _json_serializer(obj):
 
 
 def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str | None):
-    data = [asdict(i) for i in infras]
-    content = json.dumps(data, indent=2, default=_json_serializer)
+                output_file: str | None, tenancy_name: str = ""):
+    payload = {
+        "tenancy": tenancy_name or None,
+        "generated": datetime.now().strftime("%d-%b-%Y %H:%M:%S"),
+        "data": [asdict(i) for i in infras],
+    }
+    content = json.dumps(payload, indent=2, default=_json_serializer)
     if output_file:
         with open(output_file, "w", encoding="utf-8") as f:
             f.write(content)
@@ -3723,7 +3822,7 @@ def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
 # ---------------------------------------------------------------------------
 
 def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str):
+                output_file: str, tenancy_name: str = ""):
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Font, PatternFill, Alignment
@@ -3780,6 +3879,28 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
     # --- Workbook ---
     wb = Workbook()
     wb.remove(wb.active)  # remove default empty sheet
+
+    # ==========================================================================
+    # Sheet 0 — Report Info
+    # ==========================================================================
+    ws_info = wb.create_sheet("Report Info")
+    ws_info.column_dimensions["A"].width = 22
+    ws_info.column_dimensions["B"].width = 40
+    info_rows = [
+        ("Report", "Oracle Database Cloud Report"),
+        ("Generated", datetime.now().strftime("%d-%b-%Y %H:%M:%S")),
+        ("Tenancy", tenancy_name or "N/A"),
+        ("Script Version", VERSION),
+    ]
+    try:
+        script_mtime = os.path.getmtime(__file__)
+        info_rows.append(("Script Last Updated", datetime.fromtimestamp(script_mtime).strftime("%d-%b-%Y")))
+    except Exception:
+        pass
+    for r, (k, v) in enumerate(info_rows, 1):
+        c_k = ws_info.cell(row=r, column=1, value=k)
+        c_k.font = Font(bold=True, color="1F3864")
+        ws_info.cell(row=r, column=2, value=v)
 
     # ==========================================================================
     # Sheet 1 — Infrastructure
@@ -4541,6 +4662,14 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
 
     tenancy_id = oci_config.get("tenancy")
 
+    # Fetch tenancy name for reports
+    tenancy_name = ""
+    if tenancy_id:
+        try:
+            tenancy_name = id_client.get_tenancy(tenancy_id).data.name or ""
+        except Exception:
+            pass
+
     # Discover which regions to scan
     try:
         subs = id_client.list_region_subscriptions(tenancy_id).data
@@ -4690,15 +4819,19 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
     if fmt == "text":
         out_console = Console(theme=THEME) if not output_file else None
         render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                    output_file, out_console or Console(theme=THEME))
+                    output_file, out_console or Console(theme=THEME), tenancy_name=tenancy_name)
     elif fmt == "html":
-        render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file)
+        render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
+                    tenancy_name=tenancy_name)
     elif fmt == "csv":
-        render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file)
+        render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
+                   tenancy_name=tenancy_name)
     elif fmt == "json":
-        render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file)
+        render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
+                    tenancy_name=tenancy_name)
     elif fmt == "xlsx":
-        render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file)
+        render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
+                    tenancy_name=tenancy_name)
 
     if output_file:
         abs_path = os.path.abspath(output_file)
