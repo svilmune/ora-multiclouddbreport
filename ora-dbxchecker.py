@@ -4607,6 +4607,11 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
             "PDF output requires fpdf2. Install it with: pip install fpdf2"
         )
 
+    import warnings as _warnings
+    import logging as _logging
+    _warnings.filterwarnings("ignore")
+    _logging.getLogger("fpdf").setLevel(_logging.ERROR)
+
     # ── Font setup ──────────────────────────────────────────────────────────
     _SUPP = "/System/Library/Fonts/Supplemental"
     _FONT_REGULAR   = os.path.join(_SUPP, "Arial.ttf")
@@ -4682,37 +4687,10 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
             self.cell(0, 5, f"Version {VERSION}")
             self.cell(0, 5, f"Page {self.page_no()}", align="R")
 
-    # ── TOC renderer (appended at end after all page numbers are known) ──────
-    def _append_toc(pdf):
-        """Add TOC page(s) at the end of the document using the built outline."""
-        pdf.add_page()
-        pdf.set_font(_FONT, "B", 13)
-        pdf.set_text_color(*C_PRIMARY)
-        pdf.cell(0, 9, "Table of Contents", new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(2)
-        pdf.set_draw_color(*C_PRIMARY)
-        pdf.set_line_width(0.5)
-        pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
-        pdf.ln(4)
-        pdf.set_font(_FONT, "", 9)
-        for section in pdf._outline:
-            indent_mm = section.level * 6
-            pdf.set_text_color(*C_TEXT)
-            link = pdf.add_link(page=section.page_number)
-            label_w = pdf.w - pdf.l_margin - pdf.r_margin - 12 - indent_mm
-            pdf.set_x(pdf.l_margin + indent_mm)
-            pdf.cell(label_w, 5.5, section.name, link=link)
-            pdf.set_text_color(*C_FAINT)
-            pdf.cell(12, 5.5, str(section.page_number), align="R",
-                     new_x="LMARGIN", new_y="NEXT")
-
     # ── Layout helpers ────────────────────────────────────────────────────────
     def _h1(pdf, text: str):
         """Top-level section heading, registered with TOC."""
         pdf.start_section(text, level=0)
-        pdf.set_font(_FONT, "B", 13)
-        pdf.set_text_color(*C_PRIMARY)
-        pdf.cell(0, 9, text, new_x="LMARGIN", new_y="NEXT")
         pdf.set_draw_color(*C_PRIMARY)
         pdf.set_line_width(0.4)
         pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
@@ -4721,9 +4699,6 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
     def _h2(pdf, text: str):
         """Sub-section heading, registered with TOC."""
         pdf.start_section(text, level=1)
-        pdf.set_font(_FONT, "B", 10)
-        pdf.set_text_color(*C_TEXT)
-        pdf.cell(0, 7, text, new_x="LMARGIN", new_y="NEXT")
         pdf.set_draw_color(*C_BORDER)
         pdf.set_line_width(0.3)
         pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
@@ -5142,8 +5117,6 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
     pdf.set_text_color(*C_LABEL)
     pdf.cell(0, 6, f"Contains {total_res} resource(s): " + ", ".join(summary),
              new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 6, "Table of Contents is on the last page(s) of this document.",
-             new_x="LMARGIN", new_y="NEXT")
     pdf.ln(6)
 
     # TOC is appended after all content (page numbers known at that point)
@@ -5174,9 +5147,6 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
 
         if multi_region:
             pdf.start_section(f"Region: {region}", level=0)
-            pdf.set_font(_FONT, "B", 13)
-            pdf.set_text_color(*C_PRIMARY)
-            pdf.cell(0, 9, f"Region: {region}", new_x="LMARGIN", new_y="NEXT")
             pdf.set_draw_color(*C_PRIMARY)
             pdf.set_line_width(0.4)
             pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
@@ -5188,7 +5158,6 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
         _render_adb_pdf(pdf, r_avms, r_serverless)
         _render_base_db_pdf(pdf, r_base)
 
-    _append_toc(pdf)
     pdf.output(output_file)
 
 
