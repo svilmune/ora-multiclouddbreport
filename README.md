@@ -91,6 +91,7 @@ python ora-dbxchecker.py [OPTIONS]
 | `--type [all\|exadata\|exascale\|adb\|basedb]` | Limit to a specific database service type (default: `all`) |
 | `--region TEXT` | Limit scan to a specific OCI region name (default: all subscribed regions) |
 | `--format [text\|html\|csv\|json\|xlsx\|pdf]` | Output format (default: `text`) |
+| `--theme [light\|dark]` | HTML report colour theme (default: `light`). Use `--theme dark` for the dark operations-dashboard look |
 | `--output PATH` | Write output to file; relative paths only. Auto-generated for html/csv/json/xlsx/pdf if omitted |
 | `--nodbinfo` | Skip DB Home, Database, and PDB collection |
 | `--include-metrics` | Fetch 7-day avg/peak CPU, Memory, and Storage metrics from OCI Monitoring. Adds a Metrics sheet to XLSX and highlighted panels to text/HTML output. Requires `read metrics` IAM permission. Slower — one API call per metric per resource. |
@@ -107,8 +108,11 @@ python ora-dbxchecker.py [OPTIONS]
 # Scan a single Exadata infrastructure (text output to terminal)
 python ora-dbxchecker.py --ocid ocid1.cloudexadatainfrastructure.oc1...
 
-# Scan entire tenancy, HTML report (auto-named file)
+# Scan entire tenancy, HTML report — light theme (default, auto-named file)
 python ora-dbxchecker.py --tenancy --format html
+
+# HTML report with dark theme
+python ora-dbxchecker.py --tenancy --format html --theme dark
 
 # Scan compartment subtree by name, Excel report
 python ora-dbxchecker.py --compartment "Prod Databases" --format xlsx
@@ -149,7 +153,14 @@ Rich terminal output with colored panels, tables, and tree views. Covers infrast
 
 ### HTML
 
-Self-contained HTML file with embedded CSS and a modern colour-blind-friendly palette. Includes collapsible sections, a sticky navigation bar, colour-coded state badges, connection strings, update availability, and a summary table for multi-infrastructure scans. Sections for each service type are rendered when data is available.
+Self-contained HTML file with embedded CSS, Syne/IBM Plex fonts, and a modern colour-blind-friendly palette. Includes a live filter/search bar, collapsible sections with animated open/close, a sticky navigation bar with active-section highlighting, colour-coded state badges, connection strings with copy buttons, tool configuration URLs, update availability, and a summary table for multi-infrastructure scans.
+
+Two colour themes are available via `--theme`:
+
+| Theme | Description |
+|-------|-------------|
+| `light` *(default)* | Clean white/slate background with blue accents — suited for sharing and printing |
+| `dark` | Deep navy operations-dashboard look with electric cyan accents and a subtle grid texture |
 
 ### PDF
 
