@@ -455,8 +455,18 @@ class AutonomousDB:
     # Data Safe & Encryption
     data_safe_status: str = "N/A"
     encryption_type: str = "ORACLE_MANAGED"
+    # Character set
+    character_set: str = "N/A"
+    # Open mode
+    open_mode: str = "N/A"
+    # Availability domain
+    availability_domain: str = "N/A"
+    # Auto start/stop schedule (list of {day, start, stop})
+    scheduled_operations: list = field(default_factory=list)
     # Connection strings
     connection_strings: dict = field(default_factory=dict)
+    # Tool configuration: {tool_name: {"status": ..., "url": ...}}
+    db_tools: dict = field(default_factory=dict)
     # Meta
     time_created: str = "N/A"
     container_id: str = ""
@@ -1759,11 +1769,63 @@ def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
     kms_key = getattr(d, "kms_key_id", None)
     encryption_type = "CUSTOMER_MANAGED" if kms_key else "ORACLE_MANAGED"
 
+    # Character set (combine char / nchar like Base DB)
+    char_set = _s(getattr(d, "character_set", None))
+    nchar_set = _s(getattr(d, "ncharacter_set", None))
+    character_set = f"{char_set} / {nchar_set}" if char_set not in ("N/A", "") else "N/A"
+
+    # Open mode
+    open_mode = _s(getattr(d, "open_mode", None))
+
+    # Availability domain
+    availability_domain = _s(getattr(d, "availability_domain", None))
+
+    # Auto start/stop schedule
+    scheduled_operations = []
+    for op in (getattr(d, "scheduled_operations", None) or []):
+        day = _s(getattr(getattr(op, "day_of_week", None), "name", None))
+        start = _s(getattr(op, "scheduled_start_time", None))
+        stop = _s(getattr(op, "scheduled_stop_time", None))
+        scheduled_operations.append({"day": day, "start": start, "stop": stop})
+
     # Connection strings
     conn_strings: dict = {}
     cs = getattr(d, "connection_strings", None)
     if cs and getattr(cs, "all_connection_strings", None):
         conn_strings = dict(cs.all_connection_strings)
+
+    # Tool configuration: URLs from connection_urls + status from db_tools_details
+    # OCI enum names in db_tools_details → display name used in url_map
+    _OCI_TOOL_NAME = {
+        "APEX":              "APEX",
+        "DATABASE_ACTIONS":  "Database Actions",
+        "GRAPH_STUDIO":      "Graph Studio",
+        "OML":               "Machine Learning",
+        "ORDS":              "ORDS",
+        "DATA_TRANSFORMS":   "Data Transforms",
+        "MONGODB_API":       "MongoDB API",
+    }
+    db_tools: dict = {}
+    conn_urls = getattr(d, "connection_urls", None)
+    url_map = {
+        "APEX":               "apex_url",
+        "Database Actions":   "sql_dev_web_url",
+        "Graph Studio":       "graph_studio_url",
+        "Machine Learning":   "machine_learning_user_management_url",
+        "ORDS":               "ords_url",
+        "Data Transforms":    "database_transforms_url",
+        "MongoDB API":        "mongo_db_url",
+    }
+    for tool_name, url_attr in url_map.items():
+        url = _s(getattr(conn_urls, url_attr, None)) if conn_urls else "N/A"
+        db_tools[tool_name] = {"status": "N/A", "url": url}
+    for tool in (getattr(d, "db_tools_details", None) or []):
+        tname = _s(getattr(tool, "name", None))
+        is_enabled = getattr(tool, "is_enabled", None)
+        tstatus = "Enabled" if is_enabled else ("Disabled" if is_enabled is not None else "N/A")
+        display_name = _OCI_TOOL_NAME.get(tname)
+        if display_name and display_name in db_tools:
+            db_tools[display_name]["status"] = tstatus
 
     return AutonomousDB(
         name=_s(d.display_name),
@@ -1798,7 +1860,12 @@ def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
         time_maintenance_end=maint_end,
         data_safe_status=_s(getattr(d, "data_safe_status", None)),
         encryption_type=encryption_type,
+        character_set=character_set,
+        open_mode=open_mode,
+        availability_domain=availability_domain,
+        scheduled_operations=scheduled_operations,
         connection_strings=conn_strings,
+        db_tools=db_tools,
         time_created=_format_date(d.time_created),
         container_id=container_id,
     )
@@ -2281,6 +2348,23 @@ def _adb_text_panel(db: "AutonomousDB") -> Table:
         tbl.add_row("Maintenance End", db.time_maintenance_end)
     tbl.add_row("Data Safe", db.data_safe_status)
     tbl.add_row("Encryption", db.encryption_type)
+    if db.character_set != "N/A":
+        tbl.add_row("Character Set", db.character_set)
+    if db.open_mode != "N/A":
+        tbl.add_row("Open Mode", db.open_mode)
+    if db.availability_domain != "N/A":
+        tbl.add_row("Availability Domain", db.availability_domain)
+    if db.scheduled_operations:
+        schedule_str = "; ".join(
+            f"{op['day']} {op.get('start', '?')}\u2013{op.get('stop', '?')}"
+            for op in db.scheduled_operations
+        )
+        tbl.add_row("Auto Start/Stop", schedule_str)
+    if db.db_tools:
+        tbl.add_row("Tool Configuration", ", ".join(
+            f"{name}: {info.get('status', 'N/A')}" for name, info in db.db_tools.items()
+            if info.get("status", "N/A") not in ("N/A", "None", "")
+        ) or "N/A")
     tbl.add_row("Created", f"[dim]{db.time_created}[/dim]")
     return tbl
 
@@ -2821,6 +2905,30 @@ def _render_exascale_html(vaults: list, buf: io.StringIO):
     buf.write('  </div>\n')
 
 
+def _html_tool_config(tools: dict, buf: io.StringIO, indent: str) -> None:
+    """Emit a collapsed <details> block showing tool status and login URL with copy buttons."""
+    if not tools:
+        return
+    buf.write(f'{indent}<details>\n')
+    buf.write(f'{indent}  <summary>Tool Configuration</summary>\n')
+    for name, info in tools.items():
+        status = info.get("status", "N/A")
+        url = info.get("url", "N/A")
+        status_esc = html.escape(str(status))
+        name_esc = html.escape(name)
+        if url and url != "N/A":
+            url_esc = html.escape(str(url))
+            buf.write(f'{indent}  <div class="conn-string">'
+                      f'<span><b>{name_esc}</b>: {status_esc}'
+                      f' &mdash; <a href="{url_esc}" target="_blank">Open URL</a></span>'
+                      f'<button class="copy-btn" data-conn="{url_esc}" onclick="copyConn(this)">Copy URL</button>'
+                      f'</div>\n')
+        else:
+            buf.write(f'{indent}  <div class="conn-string">'
+                      f'<span><b>{name_esc}</b>: {status_esc}</span></div>\n')
+    buf.write(f'{indent}</details>\n')
+
+
 def _html_conn_details(conn: dict, buf: io.StringIO, indent: str, label: str = "Connection Strings") -> None:
     """Emit a collapsed <details> block listing connection strings with copy buttons."""
     if not conn:
@@ -2877,9 +2985,21 @@ def _render_adb_card_html(db: "AutonomousDB", buf: io.StringIO, indent: str = " 
     # Data Safe & Encryption
     buf.write(_html_row("Data Safe", db.data_safe_status, indent=indent + "  "))
     buf.write(_html_row("Encryption", db.encryption_type, indent=indent + "  "))
+    # Character set & open mode
+    buf.write(_html_row("Character Set", db.character_set, indent=indent + "  "))
+    buf.write(_html_row("Open Mode", db.open_mode, indent=indent + "  "))
+    if db.availability_domain and db.availability_domain != "N/A":
+        buf.write(_html_row("Availability Domain", db.availability_domain, indent=indent + "  "))
+    if db.scheduled_operations:
+        schedule_str = "; ".join(
+            f"{op['day']} {op.get('start', '?')}\u2013{op.get('stop', '?')}"
+            for op in db.scheduled_operations
+        )
+        buf.write(_html_row("Auto Start/Stop", schedule_str, indent=indent + "  "))
     buf.write(_html_row("Created", db.time_created, indent=indent + "  "))
     buf.write(f'{indent}  </table>\n')
     _html_conn_details(db.connection_strings, buf, indent + "  ")
+    _html_tool_config(db.db_tools, buf, indent + "  ")
     if db.metrics is not None:
         _render_metrics_html(db.metrics, buf, indent=indent + "  ")
     buf.write(f'{indent}</div>\n')
@@ -4985,6 +5105,10 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
     def _render_adb_entry_pdf(pdf, db):
         _h2(pdf, f"ADB: {db.name}")
         _kv_state_row(pdf, "State", db.lifecycle_state)
+        schedule_str = "; ".join(
+            f"{op['day']} {op.get('start', '?')}\u2013{op.get('stop', '?')}"
+            for op in db.scheduled_operations
+        ) if db.scheduled_operations else "N/A"
         rows = [
             ("DB Name", db.db_name),
             ("Workload", db.db_workload),
@@ -4993,9 +5117,19 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
             ("OCPUs / ECPUs", db.cpu_core_count if db.compute_model and db.compute_model.upper() == "OCPU" else db.compute_count),
             ("Storage (TB)", db.data_storage_size_in_tbs),
             ("Auto Scaling", db.is_auto_scaling_enabled),
+            ("Character Set", db.character_set),
+            ("Open Mode", db.open_mode),
+            ("Availability Domain", db.availability_domain),
+            ("Auto Start/Stop", schedule_str),
             ("Created", db.time_created),
         ]
         _kv_table(pdf, [(k, v) for k, v in rows if str(v) not in ("N/A", "None", "")])
+        if db.db_tools:
+            _h2(pdf, "Tool Configuration")
+            tool_rows = [(name, info.get("status", "N/A")) for name, info in db.db_tools.items()
+                         if info.get("status", "N/A") not in ("N/A", "None", "")]
+            if tool_rows:
+                _kv_table(pdf, tool_rows)
 
     def _render_base_db_pdf(pdf, base_systems):
         if not base_systems:
