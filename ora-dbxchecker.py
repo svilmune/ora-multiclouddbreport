@@ -5717,11 +5717,13 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
               help="Limit scan to a specific OCI region name (default: all subscribed regions).")
 @click.option("--include-metrics", "include_metrics", is_flag=True, default=False,
               help="Fetch 7-day CPU/Memory/Storage usage metrics (slower; requires Monitoring read access).")
+@click.option("--include-costs", "include_costs", is_flag=True, default=False,
+              help="Fetch daily and 30-day DB cost per SKU from OCI Usage API. Adds a Cost Summary section to text/HTML and a Costs sheet to XLSX. Requires 'read usage-reports' IAM permission.")
 @click.option("--show-terminated", "show_terminated", is_flag=True, default=False,
               help="Include TERMINATED resources in output (default: hidden).")
 @click.option("--theme", "html_theme", type=click.Choice(["dark", "light"], case_sensitive=False),
               default="light", show_default=True, help="HTML report colour theme (light or dark).")
-def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, quiet, debug, db_type, region_filter, include_metrics, show_terminated, html_theme):
+def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, quiet, debug, db_type, region_filter, include_metrics, include_costs, show_terminated, html_theme):
     """Oracle Database Cloud Report — multi-service OCI database scanner.
 
     \b
@@ -5762,6 +5764,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         sys.exit(1)
 
     tenancy_id = oci_config.get("tenancy")
+    cost_map: dict = {}  # compartment_id → list[CostEntry]; populated when --include-costs
 
     # Fetch tenancy name for reports
     tenancy_name = ""
@@ -5912,6 +5915,18 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             )
             sys.exit(1)
 
+    if include_costs:
+        if not tenancy_id:
+            err_console.print("[yellow]Warning:[/yellow] Cannot fetch costs — tenancy OCID unknown.")
+        else:
+            with err_console.status("[bold cyan]Fetching DB cost data from OCI Usage API…", spinner="dots"):
+                cost_map = collect_costs(usage_client, tenancy_id)
+            total_skus = sum(len(v) for v in cost_map.values())
+            err_console.print(
+                f"  Cost data: [bold]{total_skus}[/bold] SKU entries across "
+                f"{len(cost_map)} compartment(s)"
+            )
+
     total = (len(infras) + len(exascale_vaults) + len(avm_clusters) +
              len(adb_serverless) + len(base_systems))
     err_console.print(f"Collected [bold]{total}[/bold] resource(s). Rendering {fmt} output…")
@@ -5920,10 +5935,11 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
     if fmt == "text":
         out_console = Console(theme=THEME) if not output_file else None
         render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                    output_file, out_console or Console(theme=THEME), tenancy_name=tenancy_name)
+                    output_file, out_console or Console(theme=THEME), tenancy_name=tenancy_name,
+                    cost_map=cost_map)
     elif fmt == "html":
         render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name, theme=html_theme)
+                    tenancy_name=tenancy_name, theme=html_theme, cost_map=cost_map)
     elif fmt == "csv":
         render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                    tenancy_name=tenancy_name)
@@ -5932,7 +5948,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                     tenancy_name=tenancy_name)
     elif fmt == "xlsx":
         render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name)
+                    tenancy_name=tenancy_name, cost_map=cost_map)
     elif fmt == "pdf":
         render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                    tenancy_name=tenancy_name)
