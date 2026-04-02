@@ -67,6 +67,14 @@ Allow group <group> to read metrics in tenancy
 
 Memory metrics for VM Clusters (`MemoryUtilization`) require Oracle Database Management to be enabled on the cluster. If not available the field is shown as N/A with no error.
 
+**Additional permission required for `--include-costs`:**
+
+- `usage-reports` (read) — OCI Usage API for daily and 30-day cost/billing data per SKU
+
+```
+Allow group <group> to read usage-reports in tenancy
+```
+
 ## Usage
 
 ```
@@ -95,6 +103,7 @@ python ora-dbxchecker.py [OPTIONS]
 | `--output PATH` | Write output to file; relative paths only. Auto-generated for html/csv/json/xlsx/pdf if omitted |
 | `--nodbinfo` | Skip DB Home, Database, and PDB collection |
 | `--include-metrics` | Fetch 7-day avg/peak CPU, Memory, and Storage metrics from OCI Monitoring. Adds a Metrics sheet to XLSX and highlighted panels to text/HTML output. Requires `read metrics` IAM permission. Slower — one API call per metric per resource. |
+| `--include-costs` | Fetch daily and 30-day billing cost per DB SKU from OCI Usage API. Adds a Cost Summary section to text/HTML output (grouped by compartment, with infrastructure membership) and a Costs sheet to XLSX. Requires `read usage-reports` IAM permission. |
 | `--show-terminated` | Include TERMINATED resources in output (default: TERMINATED resources are hidden) |
 | `--profile TEXT` | OCI config profile name (default: `DEFAULT`) |
 | `--auth [config\|instance_principal\|resource_principal]` | Authentication method (default: `config`) |
@@ -128,6 +137,12 @@ python ora-dbxchecker.py --tenancy --type basedb --region eu-frankfurt-1
 
 # Include 7-day CPU/Memory/Storage usage metrics, HTML report
 python ora-dbxchecker.py --tenancy --include-metrics --format html
+
+# Include daily and 30-day billing costs per SKU (Cost Summary section)
+python ora-dbxchecker.py --tenancy --include-costs --format html
+
+# Combine usage metrics and cost data in one XLSX report
+python ora-dbxchecker.py --tenancy --include-metrics --include-costs --format xlsx
 
 # Metrics for Exadata VM Clusters only, Excel output
 python ora-dbxchecker.py --tenancy --type exadata --include-metrics --format xlsx
@@ -201,6 +216,7 @@ Multi-sheet Excel workbook with auto-filters, bold headers, and color-coded stat
 | Base DB Nodes | Node details for Base Database systems |
 | Base DB Patches | Available patches and upgrade history |
 | Metrics *(with `--include-metrics`)* | Region, resource type/name, compartment, avg/peak CPU %, avg/peak Memory %, avg Storage %, peak Storage GB — one row per VM Cluster, ADB, or Base DB System |
+| Costs *(with `--include-costs`)* | Compartment, infrastructure names (comma-separated), service, SKU part number, SKU name, daily cost, 30-day cost — one row per SKU per compartment |
 
 ## Usage metrics (`--include-metrics`)
 
