@@ -690,7 +690,7 @@ _VALID_AUTH_TYPES = {"config", "instance_principal", "resource_principal"}
 
 
 def build_oci_clients(profile: str, auth_type: str):
-    """Return (config_dict, signer, db_client, network_client, identity_client, dns_client, tmc_client, mon_client)."""
+    """Return (config_dict, signer, db_client, network_client, identity_client, dns_client, tmc_client, mon_client, usage_client)."""
     if auth_type not in _VALID_AUTH_TYPES:
         raise ValueError(f"--auth must be one of: {', '.join(sorted(_VALID_AUTH_TYPES))}")
     signer = None
@@ -708,7 +708,12 @@ def build_oci_clients(profile: str, auth_type: str):
     db_client, net_client, id_client, dns_client, tmc_client, mon_client = build_region_clients(
         config, signer, config.get("region", "")
     )
-    return config, signer, db_client, net_client, id_client, dns_client, tmc_client, mon_client
+    # Usage API is tenancy-scoped — one client against the home-region config
+    usage_kwargs = {"config": config, "retry_strategy": oci.retry.DEFAULT_RETRY_STRATEGY, "timeout": 60}
+    if signer:
+        usage_kwargs["signer"] = signer
+    usage_client = oci.usage_api.UsageapiClient(**usage_kwargs)
+    return config, signer, db_client, net_client, id_client, dns_client, tmc_client, mon_client, usage_client
 
 # ---------------------------------------------------------------------------
 # Compartment Discovery
@@ -5673,7 +5678,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
 
     # Build OCI clients
     try:
-        oci_config, oci_signer, db_client, net_client, id_client, dns_client, tmc_client, mon_client = build_oci_clients(profile, auth)
+        oci_config, oci_signer, db_client, net_client, id_client, dns_client, tmc_client, mon_client, usage_client = build_oci_clients(profile, auth)
     except Exception as e:
         err_console.print(f"[bold red]Error:[/bold red] Failed to initialize OCI clients: {e}")
         sys.exit(1)
