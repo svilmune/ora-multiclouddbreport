@@ -1742,6 +1742,23 @@ def collect_costs(usage_client, tenant_id: str) -> dict[str, list[CostEntry]]:
 # New Type Collectors — Exascale, ADB, Base Database
 # ---------------------------------------------------------------------------
 
+def _build_compartment_infra_map(infras, exascale_vaults, avm_clusters,
+                                  adb_serverless, base_systems) -> dict[str, list[str]]:
+    """Return dict mapping compartment_id → list of infrastructure label strings."""
+    mapping: dict[str, list[str]] = {}
+    for r in infras:
+        mapping.setdefault(r.compartment_id, []).append(f"{r.name} (Exadata)")
+    for r in exascale_vaults:
+        mapping.setdefault(r.compartment_id, []).append(f"{r.name} (Exascale)")
+    for r in avm_clusters:
+        mapping.setdefault(r.compartment_id, []).append(f"{r.name} (ADB Dedicated)")
+    for r in adb_serverless:
+        mapping.setdefault(r.compartment_id, []).append(f"{r.name} (ADB Serverless)")
+    for r in base_systems:
+        mapping.setdefault(r.compartment_id, []).append(f"{r.name} (Base DB)")
+    return mapping
+
+
 def collect_exascale(db_client, network_client, compartment_ids: list,
                      comp_name_map: dict, err_console, region: str = "N/A",
                      hide_terminated: bool = True) -> list:
@@ -2303,7 +2320,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
 # ---------------------------------------------------------------------------
 
 def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str | None, console: Console, tenancy_name: str = ""):
+                output_file: str | None, console: Console, tenancy_name: str = "",
+                cost_map: dict | None = None):
     """Render all collected database types using Rich tables, panels, and trees."""
     fout = open(output_file, "w") if output_file else None
     try:
@@ -2342,6 +2360,12 @@ def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
                 _render_base_db_text(system, target)
         else:
             target.print("[dim]No Base Database systems found.[/dim]")
+
+        # --- Cost Summary (only when --include-costs was used) ---
+        if cost_map:
+            infra_map = _build_compartment_infra_map(
+                infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
+            _render_cost_section_text(cost_map, infra_map, target)
     finally:
         if fout:
             fout.close()
@@ -2412,6 +2436,61 @@ def _render_metrics_text_panel(m: ResourceMetrics, console: Console,
 
     console.print(Panel(tbl, title="[bold]7-Day Usage Metrics[/bold]",
                         border_style="magenta"))
+
+
+def _render_cost_section_text(cost_map: dict, infra_map: dict, console: Console):
+    """Render the standalone Cost Summary section for text (Rich) output."""
+    if not cost_map:
+        return
+
+    console.print()
+    console.print(Panel("[bold]Cost Summary[/bold]  —  OCI Usage API",
+                        style="bold magenta", expand=True))
+
+    for comp_id, entries in cost_map.items():
+        if not entries:
+            continue
+        currency  = entries[0].currency
+        comp_name = entries[0].compartment_name or comp_id
+
+        # Compartment heading
+        console.print(f"\n[bold cyan]Compartment:[/bold cyan] {comp_name}")
+
+        # Infrastructure members
+        members = infra_map.get(comp_id, [])
+        if members:
+            console.print("  [dim]Infrastructures in this compartment:[/dim]")
+            for m in members:
+                console.print(f"    • {m}")
+        else:
+            console.print("  [dim](No collected infrastructures in this compartment)[/dim]")
+
+        # SKU cost table
+        tbl = Table(box=box.SIMPLE_HEAVY, show_header=True,
+                    header_style="bold magenta", show_edge=True)
+        tbl.add_column("SKU Part #",         style="info.label", no_wrap=True, min_width=14)
+        tbl.add_column("SKU Name",           no_wrap=False, min_width=32)
+        tbl.add_column("Service",            no_wrap=True,  min_width=14)
+        tbl.add_column(f"Daily ({currency})",  justify="right", min_width=14)
+        tbl.add_column(f"30-Day ({currency})", justify="right", min_width=14)
+
+        for e in entries:
+            tbl.add_row(
+                e.sku_part_number,
+                e.sku_name,
+                e.service,
+                f"{e.cost_daily:,.2f}",
+                f"{e.cost_30d:,.2f}",
+            )
+        total_daily = sum(e.cost_daily for e in entries)
+        total_30d   = sum(e.cost_30d   for e in entries)
+        tbl.add_section()
+        tbl.add_row(
+            "[bold]TOTAL[/bold]", "", "",
+            f"[bold]{total_daily:,.2f}[/bold]",
+            f"[bold]{total_30d:,.2f}[/bold]",
+        )
+        console.print(tbl)
 
 
 def _adb_text_panel(db: "AutonomousDB") -> Table:
