@@ -3437,7 +3437,8 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
 
 
 def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str | None, tenancy_name: str = "", theme: str = "light"):
+                output_file: str | None, tenancy_name: str = "", theme: str = "light",
+                cost_map: dict | None = None):
     buf = io.StringIO()
     _emit_html_header(buf, theme=theme)
 
@@ -3509,6 +3510,11 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
         script_date = datetime.fromtimestamp(script_mtime).strftime("%d-%b-%Y")
     except Exception:
         script_date = "N/A"
+    if cost_map:
+        infra_map = _build_compartment_infra_map(
+            infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
+        _render_cost_section_html(cost_map, infra_map, buf)
+
     buf.write(
         f'  <div class="report-footer">\n'
         f'    <span>Version {html.escape(VERSION)}</span>\n'
@@ -3551,6 +3557,68 @@ def _render_metrics_html(m: ResourceMetrics, buf: io.StringIO,
                   f'<td>peak {html.escape(str(m.max_storage_gb))} GB</td></tr>\n')
     buf.write(f'{indent}  </table>\n')
     buf.write(f'{indent}</div>\n')
+
+
+def _render_cost_section_html(cost_map: dict, infra_map: dict, buf: io.StringIO):
+    """Emit the Cost Summary section for HTML output."""
+    if not cost_map:
+        return
+
+    buf.write('<section id="cost-summary" class="report-section">\n')
+    buf.write('<h2 class="section-heading">Cost Summary</h2>\n')
+
+    for comp_id, entries in cost_map.items():
+        if not entries:
+            continue
+        currency    = entries[0].currency
+        comp_name   = html.escape(entries[0].compartment_name or comp_id)
+        total_daily = sum(e.cost_daily for e in entries)
+        total_30d   = sum(e.cost_30d   for e in entries)
+
+        buf.write('<div class="cost-compartment">\n')
+        buf.write(f'<h3 class="cost-compartment-name">{comp_name}</h3>\n')
+
+        # Infrastructure member list
+        members = infra_map.get(comp_id, [])
+        if members:
+            buf.write('<ul class="cost-infra-list">\n')
+            for m in members:
+                buf.write(f'  <li>{html.escape(m)}</li>\n')
+            buf.write('</ul>\n')
+        else:
+            buf.write('<p class="cost-no-infra">(No collected infrastructures in this compartment)</p>\n')
+
+        # SKU cost table
+        buf.write(f'''<table class="cost-table data-table">
+<thead><tr>
+  <th>SKU Part #</th><th>SKU Name</th><th>Service</th>
+  <th class="num">Daily ({currency})</th>
+  <th class="num">30-Day ({currency})</th>
+</tr></thead>
+<tbody>
+''')
+        for i, e in enumerate(entries):
+            row_cls = ' class="alt"' if i % 2 else ""
+            buf.write(
+                f'<tr{row_cls}>'
+                f'<td>{html.escape(e.sku_part_number)}</td>'
+                f'<td>{html.escape(e.sku_name)}</td>'
+                f'<td>{html.escape(e.service)}</td>'
+                f'<td class="num">{e.cost_daily:,.2f}</td>'
+                f'<td class="num">{e.cost_30d:,.2f}</td>'
+                f'</tr>\n'
+            )
+        buf.write(
+            f'<tr class="total-row">'
+            f'<td colspan="3"><strong>TOTAL</strong></td>'
+            f'<td class="num"><strong>{total_daily:,.2f}</strong></td>'
+            f'<td class="num"><strong>{total_30d:,.2f}</strong></td>'
+            f'</tr>\n'
+        )
+        buf.write('</tbody></table>\n')
+        buf.write('</div>\n')  # .cost-compartment
+
+    buf.write('</section>\n')  # #cost-summary
 
 
 def _html_row(label: str, value: str, css_class: str = "", indent: str = "          ") -> str:
@@ -4132,6 +4200,20 @@ def _emit_html_header(buf: io.StringIO, theme: str = "light"):
   /* === METRICS === */
   .metrics-section { background: var(--primary-light); border: 1px solid var(--primary-border); border-radius: 8px; padding: 14px 18px; margin: 12px 0; }
   .metrics-section h3 { color: var(--primary); margin: 0 0 8px 0; font-size: .92em; }
+  /* ── Cost Summary ──────────────────────────────────── */
+  #cost-summary { margin-top: 2rem; }
+  .cost-compartment { margin: 1.5rem 0 2rem; padding: 1rem 1.2rem;
+      border-left: 4px solid var(--accent); background: var(--surface); border-radius: 6px; }
+  .cost-compartment-name { font-size: 1.05rem; color: var(--accent); margin: 0 0 .6rem; }
+  .cost-infra-list { margin: .2rem 0 .8rem 1.2rem; padding: 0; font-size: .88rem; color: var(--muted); }
+  .cost-infra-list li { margin-bottom: .2rem; }
+  .cost-no-infra { font-size: .85rem; color: var(--muted); font-style: italic; margin: 0 0 .6rem; }
+  .cost-table { width: 100%; border-collapse: collapse; font-size: .85rem; margin-top: .5rem; }
+  .cost-table th { background: var(--accent); color: #fff; padding: .4rem .7rem; text-align: left; }
+  .cost-table th.num, .cost-table td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .cost-table td { padding: .35rem .7rem; border-bottom: 1px solid var(--border); }
+  .cost-table tr.alt td { background: var(--surface-alt); }
+  .cost-table tr.total-row td { border-top: 2px solid var(--border); font-weight: 600; background: var(--surface-alt); }
   /* === TOPOLOGY === */
   .topo-root { display: flex; flex-direction: column; gap: 16px; }
   .topo-infra { border: 1px solid var(--primary-border); border-radius: 10px; padding: 16px 18px; background: var(--surface); }
