@@ -3592,8 +3592,8 @@ def _render_cost_section_html(cost_map: dict, infra_map: dict, buf: io.StringIO)
         buf.write(f'''<table class="cost-table data-table">
 <thead><tr>
   <th>SKU Part #</th><th>SKU Name</th><th>Service</th>
-  <th class="num">Daily ({currency})</th>
-  <th class="num">30-Day ({currency})</th>
+  <th class="num">Daily ({html.escape(currency)})</th>
+  <th class="num">30-Day ({html.escape(currency)})</th>
 </tr></thead>
 <tbody>
 ''')
@@ -3904,6 +3904,7 @@ _HTML_LIGHT_THEME = """
     --amber-light:  #fef3c7;
     --amber-border: #fcd34d;
     --surface:  #f1f5f9;
+    --surface-alt: #e2e8f0;
     --border:   #e2e8f0;
     --text:  #1e293b;
     --muted: #64748b;
@@ -3990,6 +3991,7 @@ def _emit_html_header(buf: io.StringIO, theme: str = "light"):
     --amber-border: rgba(247,170,48,0.30);
     /* Surfaces */
     --surface:  #131d35;
+    --surface-alt: #1e2d4a;
     --border:   rgba(255,255,255,0.07);
     /* Text */
     --text:  #d8e3f5;
@@ -4203,13 +4205,13 @@ def _emit_html_header(buf: io.StringIO, theme: str = "light"):
   /* ── Cost Summary ──────────────────────────────────── */
   #cost-summary { margin-top: 2rem; }
   .cost-compartment { margin: 1.5rem 0 2rem; padding: 1rem 1.2rem;
-      border-left: 4px solid var(--accent); background: var(--surface); border-radius: 6px; }
-  .cost-compartment-name { font-size: 1.05rem; color: var(--accent); margin: 0 0 .6rem; }
+      border-left: 4px solid var(--primary); background: var(--surface); border-radius: 6px; }
+  .cost-compartment-name { font-size: 1.05rem; color: var(--primary); margin: 0 0 .6rem; }
   .cost-infra-list { margin: .2rem 0 .8rem 1.2rem; padding: 0; font-size: .88rem; color: var(--muted); }
   .cost-infra-list li { margin-bottom: .2rem; }
   .cost-no-infra { font-size: .85rem; color: var(--muted); font-style: italic; margin: 0 0 .6rem; }
   .cost-table { width: 100%; border-collapse: collapse; font-size: .85rem; margin-top: .5rem; }
-  .cost-table th { background: var(--accent); color: #fff; padding: .4rem .7rem; text-align: left; }
+  .cost-table th { background: var(--primary); color: #fff; padding: .4rem .7rem; text-align: left; }
   .cost-table th.num, .cost-table td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .cost-table td { padding: .35rem .7rem; border-bottom: 1px solid var(--border); }
   .cost-table tr.alt td { background: var(--surface-alt); }
