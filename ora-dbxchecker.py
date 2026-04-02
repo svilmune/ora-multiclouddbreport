@@ -174,6 +174,10 @@ BACKUP_SLOT_MAP: dict[str, str] = {
     "SLOT_TWELVE": "22:00-00:00 UTC",
 }
 
+# OCI Usage API service name substrings covering all DB types we collect.
+# Matched case-insensitively against the `service` field of UsageSummary.
+DB_COST_SERVICES = {"DATABASE", "AUTONOMOUS_DATABASE", "EXAINFRASTRUCTURE", "EXADATA"}
+
 # Rich theme for state colouring
 THEME = Theme({
     "state.good": "bold green",
@@ -362,6 +366,18 @@ class ResourceMetrics:
     max_mem_pct:     Optional[float] = None
     avg_storage_pct: Optional[float] = None   # 7-day mean storage utilisation %
     max_storage_gb:  Optional[float] = None   # 7-day peak storage used (GB)
+
+@dataclass
+class CostEntry:
+    """One SKU cost row for a compartment covering two time windows."""
+    compartment_id: str = ""
+    compartment_name: str = ""
+    sku_part_number: str = "N/A"
+    sku_name: str = "N/A"
+    service: str = "N/A"
+    cost_daily: float = 0.0    # computed_amount sum for last 1 day (today UTC)
+    cost_30d: float = 0.0      # computed_amount sum for last 30 days
+    currency: str = "USD"
 
 # ---------------------------------------------------------------------------
 # Extended Data Models — Exascale, Autonomous DB, Base Database
