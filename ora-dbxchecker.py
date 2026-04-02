@@ -1660,6 +1660,84 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
     return m
 
 
+def collect_costs(usage_client, tenant_id: str) -> dict[str, list[CostEntry]]:
+    """Query OCI Usage API for DB costs in two windows: last 1 day and last 30 days.
+
+    Returns dict mapping compartment_id → list[CostEntry] sorted by 30d cost desc.
+    Returns empty dict on any error — costs are optional and never fatal.
+    """
+    now        = datetime.now(timezone.utc)
+    day_start  = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    month_start = (now - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def _query(time_start, time_end) -> list:
+        try:
+            resp = usage_client.request_summarized_usages(
+                oci.usage_api.models.RequestSummarizedUsagesDetails(
+                    tenant_id=tenant_id,
+                    time_usage_started=time_start,
+                    time_usage_ended=time_end,
+                    granularity="TOTAL",
+                    query_type="COST",
+                    group_by=["skuPartNumber", "skuName", "compartmentId", "compartmentName", "service"],
+                    is_aggregate_by_time=True,
+                )
+            )
+            return resp.data.items if resp.data and resp.data.items else []
+        except oci.exceptions.ServiceError as e:
+            log.warning("Cost API query failed (%s %s): %s", e.status, e.code, e.message)
+            return []
+
+    daily_items   = _query(day_start, now)
+    monthly_items = _query(month_start, now)
+
+    def _is_db_service(service: str) -> bool:
+        s = (service or "").upper()
+        return any(kw in s for kw in DB_COST_SERVICES)
+
+    # Build lookup keyed by (compartment_id, sku_part_number)
+    lookup: dict[tuple, CostEntry] = {}
+
+    for item in monthly_items:
+        if not _is_db_service(_s(item.service)):
+            continue
+        key = (_s(item.compartment_id), _s(item.sku_part_number))
+        if key not in lookup:
+            lookup[key] = CostEntry(
+                compartment_id=_s(item.compartment_id),
+                compartment_name=_s(item.compartment_name),
+                sku_part_number=_s(item.sku_part_number),
+                sku_name=_s(item.sku_name),
+                service=_s(item.service),
+                currency=_s(item.currency) if item.currency else "USD",
+            )
+        lookup[key].cost_30d += float(item.computed_amount or 0)
+
+    for item in daily_items:
+        if not _is_db_service(_s(item.service)):
+            continue
+        key = (_s(item.compartment_id), _s(item.sku_part_number))
+        if key not in lookup:
+            lookup[key] = CostEntry(
+                compartment_id=_s(item.compartment_id),
+                compartment_name=_s(item.compartment_name),
+                sku_part_number=_s(item.sku_part_number),
+                sku_name=_s(item.sku_name),
+                service=_s(item.service),
+                currency=_s(item.currency) if item.currency else "USD",
+            )
+        lookup[key].cost_daily += float(item.computed_amount or 0)
+
+    # Group by compartment_id, sort each group by 30d cost descending
+    result: dict[str, list[CostEntry]] = {}
+    for entry in lookup.values():
+        result.setdefault(entry.compartment_id, []).append(entry)
+    for entries in result.values():
+        entries.sort(key=lambda e: e.cost_30d, reverse=True)
+
+    return result
+
+
 # ---------------------------------------------------------------------------
 # New Type Collectors — Exascale, ADB, Base Database
 # ---------------------------------------------------------------------------
