@@ -1677,7 +1677,7 @@ def collect_costs(usage_client, tenant_id: str) -> dict[str, list[CostEntry]]:
                     tenant_id=tenant_id,
                     time_usage_started=time_start,
                     time_usage_ended=time_end,
-                    granularity="TOTAL",
+                    granularity="DAILY",
                     query_type="COST",
                     group_by=["skuPartNumber", "skuName", "compartmentId", "compartmentName", "service"],
                     is_aggregate_by_time=True,
