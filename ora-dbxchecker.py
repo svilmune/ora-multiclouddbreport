@@ -6130,13 +6130,17 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         if not tenancy_id:
             err_console.print("[yellow]Warning:[/yellow] Cannot fetch costs — tenancy OCID unknown.")
         else:
-            with err_console.status("[bold cyan]Fetching DB cost data from OCI Usage API…", spinner="dots"):
-                cost_map = collect_costs(usage_client, tenancy_id)
-            total_skus = sum(len(v) for v in cost_map.values())
-            err_console.print(
-                f"  Cost data: [bold]{total_skus}[/bold] SKU entries across "
-                f"{len(cost_map)} compartment(s)"
-            )
+            try:
+                with err_console.status("[bold cyan]Fetching DB cost data from OCI Usage API…", spinner="dots"):
+                    cost_map = collect_costs(usage_client, tenancy_id)
+                total_skus = sum(len(v) for v in cost_map.values())
+                err_console.print(
+                    f"  Cost data: [bold]{total_skus}[/bold] SKU entries across "
+                    f"{len(cost_map)} compartment(s)"
+                )
+            except Exception as e:
+                err_console.print(f"[yellow]Warning:[/yellow] Cost data unavailable: {e}")
+                cost_map = {}
 
     total = (len(infras) + len(exascale_vaults) + len(avm_clusters) +
              len(adb_serverless) + len(base_systems))
