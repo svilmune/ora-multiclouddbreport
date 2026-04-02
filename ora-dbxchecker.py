@@ -1660,15 +1660,18 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
     return m
 
 
-def collect_costs(usage_client, tenant_id: str) -> dict[str, list[CostEntry]]:
+def collect_costs(usage_client, tenant_id: str,
+                  comp_name_map: dict | None = None) -> dict[str, list[CostEntry]]:
     """Query OCI Usage API for DB costs in two windows: last 1 day and last 30 days.
 
     Returns dict mapping compartment_id → list[CostEntry] sorted by 30d cost desc.
     Returns empty dict on any error — costs are optional and never fatal.
     """
-    now        = datetime.now(timezone.utc)
-    day_start  = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    month_start = (now - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0)
+    now         = datetime.now(timezone.utc)
+    today       = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow    = today + timedelta(days=1)   # API requires exact midnight timestamps
+    day_start   = today
+    month_start = (today - timedelta(days=30))
 
     def _query(time_start, time_end) -> list:
         try:
@@ -1679,7 +1682,8 @@ def collect_costs(usage_client, tenant_id: str) -> dict[str, list[CostEntry]]:
                     time_usage_ended=time_end,
                     granularity="DAILY",
                     query_type="COST",
-                    group_by=["skuPartNumber", "skuName", "compartmentId", "compartmentName", "service"],
+                    group_by=["skuPartNumber", "skuName", "compartmentId", "service"],
+                    compartment_depth=6,
                     is_aggregate_by_time=True,
                 )
             )
@@ -1688,8 +1692,8 @@ def collect_costs(usage_client, tenant_id: str) -> dict[str, list[CostEntry]]:
             log.warning("Cost API query failed (%s %s): %s", e.status, e.code, e.message)
             return []
 
-    daily_items   = _query(day_start, now)
-    monthly_items = _query(month_start, now)
+    daily_items   = _query(day_start, tomorrow)
+    monthly_items = _query(month_start, tomorrow)
 
     def _is_db_service(service: str) -> bool:
         s = (service or "").upper()
@@ -1698,14 +1702,17 @@ def collect_costs(usage_client, tenant_id: str) -> dict[str, list[CostEntry]]:
     # Build lookup keyed by (compartment_id, sku_part_number)
     lookup: dict[tuple, CostEntry] = {}
 
+    _cname = (comp_name_map or {}).get
+
     for item in monthly_items:
         if not _is_db_service(_s(item.service)):
             continue
-        key = (_s(item.compartment_id), _s(item.sku_part_number))
+        comp_id = _s(item.compartment_id)
+        key = (comp_id, _s(item.sku_part_number))
         if key not in lookup:
             lookup[key] = CostEntry(
-                compartment_id=_s(item.compartment_id),
-                compartment_name=_s(item.compartment_name),
+                compartment_id=comp_id,
+                compartment_name=_cname(comp_id, comp_id),
                 sku_part_number=_s(item.sku_part_number),
                 sku_name=_s(item.sku_name),
                 service=_s(item.service),
@@ -1716,11 +1723,12 @@ def collect_costs(usage_client, tenant_id: str) -> dict[str, list[CostEntry]]:
     for item in daily_items:
         if not _is_db_service(_s(item.service)):
             continue
-        key = (_s(item.compartment_id), _s(item.sku_part_number))
+        comp_id = _s(item.compartment_id)
+        key = (comp_id, _s(item.sku_part_number))
         if key not in lookup:
             lookup[key] = CostEntry(
-                compartment_id=_s(item.compartment_id),
-                compartment_name=_s(item.compartment_name),
+                compartment_id=comp_id,
+                compartment_name=_cname(comp_id, comp_id),
                 sku_part_number=_s(item.sku_part_number),
                 sku_name=_s(item.sku_name),
                 service=_s(item.service),
@@ -6132,7 +6140,8 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         else:
             try:
                 with err_console.status("[bold cyan]Fetching DB cost data from OCI Usage API…", spinner="dots"):
-                    cost_map = collect_costs(usage_client, tenancy_id)
+                    _cmap = comp_name_map if "comp_name_map" in dir() else {}
+                    cost_map = collect_costs(usage_client, tenancy_id, comp_name_map=_cmap)
                 total_skus = sum(len(v) for v in cost_map.values())
                 err_console.print(
                     f"  Cost data: [bold]{total_skus}[/bold] SKU entries across "
