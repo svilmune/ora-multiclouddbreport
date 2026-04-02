@@ -4502,7 +4502,7 @@ def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
 # ---------------------------------------------------------------------------
 
 def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str, tenancy_name: str = ""):
+                output_file: str, tenancy_name: str = "", cost_map: dict | None = None):
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Font, PatternFill, Alignment
@@ -5270,6 +5270,54 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             for col, v in enumerate(row_vals, 1):
                 data_cell(ws_met, i, col, v, fill_hex=alt)
         ws_met.auto_filter.ref = ws_met.dimensions
+
+    # ==========================================================================
+    # Sheet 10 — Costs (only when --include-costs was used)
+    # ==========================================================================
+    CLR_COSTS_HDR = "7C3AED"
+    CLR_COSTS_ALT = "F5F3FF"
+
+    if cost_map:
+        infra_map = _build_compartment_infra_map(
+            infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
+        all_cost_rows = []
+        currency_label = "USD"
+        for comp_id, entries in cost_map.items():
+            if not entries:
+                continue
+            currency_label = entries[0].currency
+            comp_name    = entries[0].compartment_name or comp_id
+            infra_labels = ", ".join(infra_map.get(comp_id, [])) or "—"
+            for e in entries:
+                all_cost_rows.append([
+                    comp_name, infra_labels, e.service,
+                    e.sku_part_number, e.sku_name,
+                    e.cost_daily, e.cost_30d,
+                ])
+
+        if all_cost_rows:
+            ws_cost = wb.create_sheet("Costs")
+            setup_sheet(ws_cost)
+            cost_headers = [
+                "Compartment", "Infrastructures", "Service",
+                "SKU Part #", "SKU Name",
+                f"Daily Cost ({currency_label})", f"30-Day Cost ({currency_label})",
+            ]
+            cost_widths = [28, 40, 18, 16, 44, 16, 16]
+            for col, h in enumerate(cost_headers, 1):
+                c = ws_cost.cell(row=1, column=col, value=h)
+                c.fill = PatternFill(fill_type="solid", fgColor=CLR_COSTS_HDR)
+                c.font = Font(bold=True, color="FFFFFF")
+                c.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
+            set_col_widths(ws_cost, cost_widths)
+            ws_cost.row_dimensions[1].height = 30
+            ws_cost.freeze_panes = "A2"
+
+            for i, row_vals in enumerate(all_cost_rows, 2):
+                alt = CLR_COSTS_ALT if (i % 2 == 0) else None
+                for col, v in enumerate(row_vals, 1):
+                    data_cell(ws_cost, i, col, v, fill_hex=alt)
+            ws_cost.auto_filter.ref = ws_cost.dimensions
 
     wb.save(output_file)
 
