@@ -180,10 +180,15 @@ DB_COST_SERVICES = {"DATABASE", "AUTONOMOUS_DATABASE", "EXAINFRASTRUCTURE", "EXA
 
 # Exadata per-resource cost categories — ordered list of (label, keywords).
 # Matched against uppercase SKU name after confirming "EXADATA" is present.
+# "Infrastructure" catches the Quarter Rack Instance Meter (X8M/X9M) and ECPU
+# compute SKUs that bill against the cloudexadatainfrastructure OCID.
+# "Storage" catches separate storage SKUs (present on some newer ECPU contracts).
+# "Database/OCPUs" catches additional OCPU/BYOL and Database license SKUs that
+# bill against the cloudvmcluster OCID.
 EXADATA_COST_CATEGORIES = [
-    ("ECPU",     ["COMPUTE INSTANCE"]),
-    ("Storage",  ["STORAGE INSTANCE"]),
-    ("Database", ["DATABASE EXADATA", "BYOL"]),
+    ("Infrastructure", ["INSTANCE METER", "ECPU COMPUTE", "QUARTER RACK"]),
+    ("Storage",        ["EXADATA STORAGE", "STORAGE INSTANCE"]),
+    ("Database/OCPUs", ["DATABASE EXADATA", "BYOL", "ADDITIONAL OCPU"]),
 ]
 
 # Rich theme for state colouring
@@ -2535,10 +2540,10 @@ def _render_metrics_text_panel(m: ResourceMetrics, console: Console,
 
 
 def _build_infra_resource_cost(infra, resource_cost_map: dict) -> dict | None:
-    """Aggregate per-resource cost entries for one Exadata infrastructure.
+    """Aggregate per-resource cost entries for one Exadata infrastructure (totals only).
 
-    Combines costs for the infrastructure OCID (ECPU + Storage SKUs) and all
-    VM cluster OCIDs under it (Database/BYOL SKU).  Returns a dict:
+    Combines costs for the infrastructure OCID (Infrastructure/Storage SKUs) and all
+    VM cluster OCIDs under it (Database/OCPUs SKUs).  Returns a dict:
         {"daily": {cat: float}, "30d": {cat: float}, "currency": str}
     or None when no data is available for this infrastructure.
     """
@@ -2559,6 +2564,50 @@ def _build_infra_resource_cost(infra, resource_cost_map: dict) -> dict | None:
     return merged if found else None
 
 
+def _build_infra_cost_rows(infra, resource_cost_map: dict) -> list[dict] | None:
+    """Return per-resource cost rows for one Exadata infrastructure.
+
+    Returns a list of row dicts (or None if no data found):
+      - Infra-level rows: vm_cluster_name=None, category=cat, daily=float, 30d=float
+      - VM cluster rows:  vm_cluster_name=str, category=cat, daily=float, 30d=float
+    Each dict has keys: vm_cluster_name, category, daily, "30d", currency.
+    Infra-level costs (Infrastructure/Storage) are aggregated into one row set.
+    Per-VM-cluster costs (Database/OCPUs) produce one row per VM cluster.
+    """
+    cats = [cat for cat, _ in EXADATA_COST_CATEGORIES]
+    rows: list[dict] = []
+    currency = "USD"
+    found = False
+
+    # Infra-level costs (bills against infra OCID: Infrastructure + Storage SKUs)
+    infra_entry = resource_cost_map.get(infra.infra_id)
+    if infra_entry:
+        found = True
+        currency = infra_entry["currency"]
+        for cat in cats:
+            d = infra_entry["daily"].get(cat, 0.0)
+            m = infra_entry["30d"].get(cat, 0.0)
+            if d or m:
+                rows.append({"vm_cluster_name": None, "category": cat,
+                             "daily": d, "30d": m, "currency": currency})
+
+    # Per-VM-cluster costs (bills against VM cluster OCID: Database/OCPUs SKUs)
+    for vm in infra.vm_clusters:
+        vm_entry = resource_cost_map.get(vm.vm_cluster_id)
+        if not vm_entry:
+            continue
+        found = True
+        currency = vm_entry["currency"]
+        for cat in cats:
+            d = vm_entry["daily"].get(cat, 0.0)
+            m = vm_entry["30d"].get(cat, 0.0)
+            if d or m:
+                rows.append({"vm_cluster_name": vm.name, "category": cat,
+                             "daily": d, "30d": m, "currency": currency})
+
+    return rows if found else None
+
+
 def _render_cost_section_text(cost_map: dict, infra_map: dict, console: Console,
                               infras: list | None = None,
                               resource_cost_map: dict | None = None):
@@ -2572,33 +2621,36 @@ def _render_cost_section_text(cost_map: dict, infra_map: dict, console: Console,
 
     # --- Per-infrastructure Exadata cost breakdown (resource OCID grouping) ---
     if resource_cost_map and infras:
-        cats = [cat for cat, _ in EXADATA_COST_CATEGORIES]
         console.print("\n[bold cyan]Per-Infrastructure Cost (Exadata SKUs)[/bold cyan]")
         tbl = Table(box=box.SIMPLE_HEAVY, show_header=True,
                     header_style="bold magenta", show_edge=True)
         tbl.add_column("Infrastructure", no_wrap=True, min_width=24)
-        tbl.add_column("Category",       no_wrap=True, min_width=12)
+        tbl.add_column("VM Cluster",     no_wrap=True, min_width=20)
+        tbl.add_column("Category",       no_wrap=True, min_width=16)
         tbl.add_column("Daily (USD)",    justify="right", min_width=14)
         tbl.add_column("30-Day (USD)",   justify="right", min_width=14)
         for infra in infras:
-            rc = _build_infra_resource_cost(infra, resource_cost_map)
-            if rc is None:
+            rows = _build_infra_cost_rows(infra, resource_cost_map)
+            if rows is None:
                 continue
-            currency = rc["currency"]
-            tbl.columns[2].header = f"Daily ({currency})"
-            tbl.columns[3].header = f"30-Day ({currency})"
+            currency = rows[0]["currency"] if rows else "USD"
+            tbl.columns[3].header = f"Daily ({currency})"
+            tbl.columns[4].header = f"30-Day ({currency})"
             first = True
-            for cat in cats:
+            total_d = total_m = 0.0
+            for r in rows:
+                vm_label = r["vm_cluster_name"] or "—"
                 tbl.add_row(
                     infra.name if first else "",
-                    cat,
-                    f"{rc['daily'].get(cat, 0):,.2f}",
-                    f"{rc['30d'].get(cat, 0):,.2f}",
+                    vm_label,
+                    r["category"],
+                    f"{r['daily']:,.2f}",
+                    f"{r['30d']:,.2f}",
                 )
                 first = False
-            total_d = sum(rc["daily"].get(c, 0) for c in cats)
-            total_m = sum(rc["30d"].get(c, 0) for c in cats)
-            tbl.add_row("", "[bold]TOTAL[/bold]",
+                total_d += r["daily"]
+                total_m += r["30d"]
+            tbl.add_row("", "", "[bold]TOTAL[/bold]",
                         f"[bold]{total_d:,.2f}[/bold]",
                         f"[bold]{total_m:,.2f}[/bold]")
             tbl.add_section()
@@ -3727,34 +3779,37 @@ def _render_cost_section_html(cost_map: dict, infra_map: dict, buf: io.StringIO,
 
     # --- Per-infrastructure Exadata breakdown ---
     if resource_cost_map and infras:
-        cats = [cat for cat, _ in EXADATA_COST_CATEGORIES]
         buf.write('<div class="cost-compartment">\n')
         buf.write('<h3 class="cost-compartment-name">Per-Infrastructure Cost (Exadata SKUs)</h3>\n')
         buf.write('<table class="cost-table data-table">\n')
-        buf.write('<thead><tr><th>Infrastructure</th><th>Category</th>'
+        buf.write('<thead><tr><th>Infrastructure</th><th>VM Cluster</th><th>Category</th>'
                   '<th class="num">Daily (USD)</th><th class="num">30-Day (USD)</th></tr></thead>\n')
         buf.write('<tbody>\n')
         row_idx = 0
         for infra in infras:
-            rc = _build_infra_resource_cost(infra, resource_cost_map)
-            if rc is None:
+            rows = _build_infra_cost_rows(infra, resource_cost_map)
+            if rows is None:
                 continue
-            currency = rc["currency"]
-            for i, cat in enumerate(cats):
+            currency = rows[0]["currency"] if rows else "USD"
+            total_d = total_m = 0.0
+            for i, r in enumerate(rows):
                 alt = ' class="alt"' if row_idx % 2 else ""
-                infra_cell = f'<td rowspan="{len(cats)+1}">{html.escape(infra.name)}</td>' if i == 0 else ""
+                infra_cell = (f'<td rowspan="{len(rows)+1}">{html.escape(infra.name)}</td>'
+                              if i == 0 else "")
+                vm_label = html.escape(r["vm_cluster_name"] or "—")
                 buf.write(
                     f'<tr{alt}>{infra_cell}'
-                    f'<td>{html.escape(cat)}</td>'
-                    f'<td class="num">{rc["daily"].get(cat, 0):,.2f}</td>'
-                    f'<td class="num">{rc["30d"].get(cat, 0):,.2f}</td></tr>\n'
+                    f'<td>{vm_label}</td>'
+                    f'<td>{html.escape(r["category"])}</td>'
+                    f'<td class="num">{r["daily"]:,.2f}</td>'
+                    f'<td class="num">{r["30d"]:,.2f}</td></tr>\n'
                 )
+                total_d += r["daily"]
+                total_m += r["30d"]
                 row_idx += 1
-            total_d = sum(rc["daily"].get(c, 0) for c in cats)
-            total_m = sum(rc["30d"].get(c, 0) for c in cats)
             buf.write(
                 f'<tr class="total-row">'
-                f'<td><strong>TOTAL</strong></td>'
+                f'<td colspan="2"><strong>TOTAL</strong></td>'
                 f'<td class="num"><strong>{total_d:,.2f}</strong></td>'
                 f'<td class="num"><strong>{total_m:,.2f}</strong></td></tr>\n'
             )
@@ -5473,33 +5528,31 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
     CLR_ICOSTS_ALT = "F0FDFA"
 
     if resource_cost_map and infras:
-        cats = [cat for cat, _ in EXADATA_COST_CATEGORIES]
         icost_rows = []
+        currency_ic = "USD"
         for infra in infras:
-            rc = _build_infra_resource_cost(infra, resource_cost_map)
-            if rc is None:
+            rows = _build_infra_cost_rows(infra, resource_cost_map)
+            if rows is None:
                 continue
-            currency = rc["currency"]
-            for cat in cats:
+            currency_ic = rows[0]["currency"] if rows else currency_ic
+            comp_label = infra.compartment_name or infra.compartment_id
+            total_d = total_m = 0.0
+            for r in rows:
                 icost_rows.append([
-                    infra.name, infra.region,
-                    infra.compartment_name or infra.compartment_id,
-                    cat,
-                    rc["daily"].get(cat, 0.0),
-                    rc["30d"].get(cat, 0.0),
+                    infra.name, r["vm_cluster_name"] or "—", infra.region,
+                    comp_label, r["category"], r["daily"], r["30d"],
                 ])
-            total_d = sum(rc["daily"].get(c, 0) for c in cats)
-            total_m = sum(rc["30d"].get(c, 0) for c in cats)
-            icost_rows.append([infra.name, infra.region,
-                                infra.compartment_name or infra.compartment_id,
-                                "TOTAL", total_d, total_m])
+                total_d += r["daily"]
+                total_m += r["30d"]
+            icost_rows.append([infra.name, "TOTAL", infra.region,
+                                comp_label, "TOTAL", total_d, total_m])
 
         if icost_rows:
             ws_ic = wb.create_sheet("Infra Costs")
             setup_sheet(ws_ic)
-            ic_headers = ["Infrastructure", "Region", "Compartment",
-                          "Category", f"Daily Cost (USD)", f"30-Day Cost (USD)"]
-            ic_widths   = [30, 18, 28, 14, 18, 18]
+            ic_headers = ["Infrastructure", "VM Cluster", "Region", "Compartment",
+                          "Category", f"Daily Cost ({currency_ic})", f"30-Day Cost ({currency_ic})"]
+            ic_widths   = [30, 28, 18, 28, 18, 18, 18]
             for col, h in enumerate(ic_headers, 1):
                 c = ws_ic.cell(row=1, column=col, value=h)
                 c.fill = PatternFill(fill_type="solid", fgColor=CLR_ICOSTS_HDR)
