@@ -716,8 +716,20 @@ def build_oci_clients(profile: str, auth_type: str):
     db_client, net_client, id_client, dns_client, tmc_client, mon_client = build_region_clients(
         config, signer, config.get("region", "")
     )
-    # Usage API is tenancy-scoped — one client against the home-region config
-    usage_kwargs = {"config": config, "retry_strategy": oci.retry.DEFAULT_RETRY_STRATEGY, "timeout": 60}
+    # Usage API only works from the tenancy home region — detect it via region subscriptions
+    home_region = config.get("region", "")
+    tenancy_id = config.get("tenancy") or (signer.tenancy_id if signer else "")
+    if tenancy_id:
+        try:
+            subs = id_client.list_region_subscriptions(tenancy_id).data
+            for sub in subs:
+                if getattr(sub, "is_home_region", False):
+                    home_region = sub.region_name
+                    break
+        except Exception:
+            pass  # fall back to profile region
+    usage_kwargs = {"config": {**config, "region": home_region},
+                    "retry_strategy": oci.retry.DEFAULT_RETRY_STRATEGY, "timeout": 60}
     if signer:
         usage_kwargs["signer"] = signer
     usage_client = oci.usage_api.UsageapiClient(**usage_kwargs)
