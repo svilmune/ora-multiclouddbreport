@@ -178,6 +178,14 @@ BACKUP_SLOT_MAP: dict[str, str] = {
 # Matched case-insensitively against the `service` field of UsageSummary.
 DB_COST_SERVICES = {"DATABASE", "AUTONOMOUS_DATABASE", "EXAINFRASTRUCTURE", "EXADATA"}
 
+# Exadata per-resource cost categories — ordered list of (label, keywords).
+# Matched against uppercase SKU name after confirming "EXADATA" is present.
+EXADATA_COST_CATEGORIES = [
+    ("ECPU",     ["COMPUTE INSTANCE"]),
+    ("Storage",  ["STORAGE INSTANCE"]),
+    ("Database", ["DATABASE EXADATA", "BYOL"]),
+]
+
 # Rich theme for state colouring
 THEME = Theme({
     "state.good": "bold green",
@@ -1746,6 +1754,73 @@ def collect_costs(usage_client, tenant_id: str,
     return result
 
 
+def _exadata_sku_category(sku_name: str) -> str | None:
+    """Return ECPU/Storage/Database category for an Exadata SKU, or None."""
+    s = sku_name.upper()
+    if "EXADATA" not in s:
+        return None
+    for category, keywords in EXADATA_COST_CATEGORIES:
+        if any(kw in s for kw in keywords):
+            return category
+    return None
+
+
+def collect_resource_costs(usage_client, tenant_id: str) -> dict[str, dict]:
+    """Query OCI Usage API grouped by resourceId for Exadata SKU cost breakdown.
+
+    Returns dict mapping resource_id → {
+        "daily":    {"ECPU": float, "Storage": float, "Database": float},
+        "30d":      {"ECPU": float, "Storage": float, "Database": float},
+        "currency": str,
+    }
+    Only Exadata SKUs (matching EXADATA_COST_CATEGORIES) are included.
+    Returns {} on any error.
+    """
+    today       = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow    = today + timedelta(days=1)
+    month_start = today - timedelta(days=30)
+
+    def _query(time_start, time_end) -> list:
+        try:
+            resp = usage_client.request_summarized_usages(
+                oci.usage_api.models.RequestSummarizedUsagesDetails(
+                    tenant_id=tenant_id,
+                    time_usage_started=time_start,
+                    time_usage_ended=time_end,
+                    granularity="DAILY",
+                    query_type="COST",
+                    group_by=["resourceId", "skuPartNumber", "skuName"],
+                    is_aggregate_by_time=True,
+                )
+            )
+            return resp.data.items if resp.data and resp.data.items else []
+        except oci.exceptions.ServiceError as e:
+            log.warning("Resource cost query failed (%s %s): %s", e.status, e.code, e.message)
+            return []
+
+    def _zero_cats() -> dict:
+        return {cat: 0.0 for cat, _ in EXADATA_COST_CATEGORIES}
+
+    result: dict[str, dict] = {}
+
+    for window, items in [("30d", _query(month_start, tomorrow)),
+                           ("daily", _query(today, tomorrow))]:
+        for item in items:
+            cat = _exadata_sku_category(_s(item.sku_name))
+            if cat is None:
+                continue
+            rid = _s(item.resource_id)
+            if rid not in result:
+                result[rid] = {
+                    "daily": _zero_cats(),
+                    "30d":   _zero_cats(),
+                    "currency": _s(item.currency) if item.currency else "USD",
+                }
+            result[rid][window][cat] += float(item.computed_amount or 0)
+
+    return result
+
+
 # ---------------------------------------------------------------------------
 # New Type Collectors — Exascale, ADB, Base Database
 # ---------------------------------------------------------------------------
@@ -2329,7 +2404,7 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
 
 def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str | None, console: Console, tenancy_name: str = "",
-                cost_map: dict | None = None):
+                cost_map: dict | None = None, resource_cost_map: dict | None = None):
     """Render all collected database types using Rich tables, panels, and trees."""
     fout = open(output_file, "w") if output_file else None
     try:
@@ -2370,10 +2445,11 @@ def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             target.print("[dim]No Base Database systems found.[/dim]")
 
         # --- Cost Summary (only when --include-costs was used) ---
-        if cost_map:
+        if cost_map or resource_cost_map:
             infra_map = _build_compartment_infra_map(
                 infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
-            _render_cost_section_text(cost_map, infra_map, target)
+            _render_cost_section_text(cost_map or {}, infra_map, target,
+                                      infras=infras, resource_cost_map=resource_cost_map or {})
     finally:
         if fout:
             fout.close()
@@ -2446,25 +2522,85 @@ def _render_metrics_text_panel(m: ResourceMetrics, console: Console,
                         border_style="magenta"))
 
 
-def _render_cost_section_text(cost_map: dict, infra_map: dict, console: Console):
+def _build_infra_resource_cost(infra, resource_cost_map: dict) -> dict | None:
+    """Aggregate per-resource cost entries for one Exadata infrastructure.
+
+    Combines costs for the infrastructure OCID (ECPU + Storage SKUs) and all
+    VM cluster OCIDs under it (Database/BYOL SKU).  Returns a dict:
+        {"daily": {cat: float}, "30d": {cat: float}, "currency": str}
+    or None when no data is available for this infrastructure.
+    """
+    cats = [cat for cat, _ in EXADATA_COST_CATEGORIES]
+    merged: dict = {"daily": {c: 0.0 for c in cats},
+                    "30d":   {c: 0.0 for c in cats},
+                    "currency": "USD"}
+    found = False
+    for rid in [infra.infra_id] + [vm.vm_cluster_id for vm in infra.vm_clusters]:
+        entry = resource_cost_map.get(rid)
+        if not entry:
+            continue
+        found = True
+        merged["currency"] = entry["currency"]
+        for window in ("daily", "30d"):
+            for cat in cats:
+                merged[window][cat] += entry[window].get(cat, 0.0)
+    return merged if found else None
+
+
+def _render_cost_section_text(cost_map: dict, infra_map: dict, console: Console,
+                              infras: list | None = None,
+                              resource_cost_map: dict | None = None):
     """Render the standalone Cost Summary section for text (Rich) output."""
-    if not cost_map:
+    if not cost_map and not resource_cost_map:
         return
 
     console.print()
     console.print(Panel("[bold]Cost Summary[/bold]  —  OCI Usage API",
                         style="bold magenta", expand=True))
 
+    # --- Per-infrastructure Exadata cost breakdown (resource OCID grouping) ---
+    if resource_cost_map and infras:
+        cats = [cat for cat, _ in EXADATA_COST_CATEGORIES]
+        console.print("\n[bold cyan]Per-Infrastructure Cost (Exadata SKUs)[/bold cyan]")
+        tbl = Table(box=box.SIMPLE_HEAVY, show_header=True,
+                    header_style="bold magenta", show_edge=True)
+        tbl.add_column("Infrastructure", no_wrap=True, min_width=24)
+        tbl.add_column("Category",       no_wrap=True, min_width=12)
+        tbl.add_column("Daily (USD)",    justify="right", min_width=14)
+        tbl.add_column("30-Day (USD)",   justify="right", min_width=14)
+        for infra in infras:
+            rc = _build_infra_resource_cost(infra, resource_cost_map)
+            if rc is None:
+                continue
+            currency = rc["currency"]
+            tbl.columns[2].header = f"Daily ({currency})"
+            tbl.columns[3].header = f"30-Day ({currency})"
+            first = True
+            for cat in cats:
+                tbl.add_row(
+                    infra.name if first else "",
+                    cat,
+                    f"{rc['daily'].get(cat, 0):,.2f}",
+                    f"{rc['30d'].get(cat, 0):,.2f}",
+                )
+                first = False
+            total_d = sum(rc["daily"].get(c, 0) for c in cats)
+            total_m = sum(rc["30d"].get(c, 0) for c in cats)
+            tbl.add_row("", "[bold]TOTAL[/bold]",
+                        f"[bold]{total_d:,.2f}[/bold]",
+                        f"[bold]{total_m:,.2f}[/bold]")
+            tbl.add_section()
+        console.print(tbl)
+
+    # --- Compartment-level SKU detail ---
     for comp_id, entries in cost_map.items():
         if not entries:
             continue
         currency  = entries[0].currency
         comp_name = entries[0].compartment_name or comp_id
 
-        # Compartment heading
         console.print(f"\n[bold cyan]Compartment:[/bold cyan] {comp_name}")
 
-        # Infrastructure members
         members = infra_map.get(comp_id, [])
         if members:
             console.print("  [dim]Infrastructures in this compartment:[/dim]")
@@ -2473,7 +2609,6 @@ def _render_cost_section_text(cost_map: dict, infra_map: dict, console: Console)
         else:
             console.print("  [dim](No collected infrastructures in this compartment)[/dim]")
 
-        # SKU cost table
         tbl = Table(box=box.SIMPLE_HEAVY, show_header=True,
                     header_style="bold magenta", show_edge=True)
         tbl.add_column("SKU Part #",         style="info.label", no_wrap=True, min_width=14)
@@ -3446,7 +3581,7 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
 
 def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str | None, tenancy_name: str = "", theme: str = "light",
-                cost_map: dict | None = None):
+                cost_map: dict | None = None, resource_cost_map: dict | None = None):
     buf = io.StringIO()
     _emit_html_header(buf, theme=theme)
 
@@ -3518,10 +3653,11 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
         script_date = datetime.fromtimestamp(script_mtime).strftime("%d-%b-%Y")
     except Exception:
         script_date = "N/A"
-    if cost_map:
+    if cost_map or resource_cost_map:
         infra_map = _build_compartment_infra_map(
             infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
-        _render_cost_section_html(cost_map, infra_map, buf)
+        _render_cost_section_html(cost_map or {}, infra_map, buf,
+                                  infras=infras, resource_cost_map=resource_cost_map or {})
 
     buf.write(
         f'  <div class="report-footer">\n'
@@ -3567,13 +3703,51 @@ def _render_metrics_html(m: ResourceMetrics, buf: io.StringIO,
     buf.write(f'{indent}</div>\n')
 
 
-def _render_cost_section_html(cost_map: dict, infra_map: dict, buf: io.StringIO):
+def _render_cost_section_html(cost_map: dict, infra_map: dict, buf: io.StringIO,
+                              infras: list | None = None,
+                              resource_cost_map: dict | None = None):
     """Emit the Cost Summary section for HTML output."""
-    if not cost_map:
+    if not cost_map and not resource_cost_map:
         return
 
     buf.write('<section id="cost-summary" class="report-section">\n')
     buf.write('<h2 class="section-heading">Cost Summary</h2>\n')
+
+    # --- Per-infrastructure Exadata breakdown ---
+    if resource_cost_map and infras:
+        cats = [cat for cat, _ in EXADATA_COST_CATEGORIES]
+        buf.write('<div class="cost-compartment">\n')
+        buf.write('<h3 class="cost-compartment-name">Per-Infrastructure Cost (Exadata SKUs)</h3>\n')
+        buf.write('<table class="cost-table data-table">\n')
+        buf.write('<thead><tr><th>Infrastructure</th><th>Category</th>'
+                  '<th class="num">Daily (USD)</th><th class="num">30-Day (USD)</th></tr></thead>\n')
+        buf.write('<tbody>\n')
+        row_idx = 0
+        for infra in infras:
+            rc = _build_infra_resource_cost(infra, resource_cost_map)
+            if rc is None:
+                continue
+            currency = rc["currency"]
+            for i, cat in enumerate(cats):
+                alt = ' class="alt"' if row_idx % 2 else ""
+                infra_cell = f'<td rowspan="{len(cats)+1}">{html.escape(infra.name)}</td>' if i == 0 else ""
+                buf.write(
+                    f'<tr{alt}>{infra_cell}'
+                    f'<td>{html.escape(cat)}</td>'
+                    f'<td class="num">{rc["daily"].get(cat, 0):,.2f}</td>'
+                    f'<td class="num">{rc["30d"].get(cat, 0):,.2f}</td></tr>\n'
+                )
+                row_idx += 1
+            total_d = sum(rc["daily"].get(c, 0) for c in cats)
+            total_m = sum(rc["30d"].get(c, 0) for c in cats)
+            buf.write(
+                f'<tr class="total-row">'
+                f'<td><strong>TOTAL</strong></td>'
+                f'<td class="num"><strong>{total_d:,.2f}</strong></td>'
+                f'<td class="num"><strong>{total_m:,.2f}</strong></td></tr>\n'
+            )
+            row_idx += 1
+        buf.write('</tbody></table>\n</div>\n')
 
     for comp_id, entries in cost_map.items():
         if not entries:
@@ -4510,7 +4684,8 @@ def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
 # ---------------------------------------------------------------------------
 
 def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str, tenancy_name: str = "", cost_map: dict | None = None):
+                output_file: str, tenancy_name: str = "", cost_map: dict | None = None,
+                resource_cost_map: dict | None = None):
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Font, PatternFill, Alignment
@@ -5280,7 +5455,55 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
         ws_met.auto_filter.ref = ws_met.dimensions
 
     # ==========================================================================
-    # Sheet 10 — Costs (only when --include-costs was used)
+    # Sheet 10 — Infra Costs (per-resource Exadata breakdown, --include-costs)
+    # ==========================================================================
+    CLR_ICOSTS_HDR = "0F766E"
+    CLR_ICOSTS_ALT = "F0FDFA"
+
+    if resource_cost_map and infras:
+        cats = [cat for cat, _ in EXADATA_COST_CATEGORIES]
+        icost_rows = []
+        for infra in infras:
+            rc = _build_infra_resource_cost(infra, resource_cost_map)
+            if rc is None:
+                continue
+            currency = rc["currency"]
+            for cat in cats:
+                icost_rows.append([
+                    infra.name, infra.region,
+                    infra.compartment_name or infra.compartment_id,
+                    cat,
+                    rc["daily"].get(cat, 0.0),
+                    rc["30d"].get(cat, 0.0),
+                ])
+            total_d = sum(rc["daily"].get(c, 0) for c in cats)
+            total_m = sum(rc["30d"].get(c, 0) for c in cats)
+            icost_rows.append([infra.name, infra.region,
+                                infra.compartment_name or infra.compartment_id,
+                                "TOTAL", total_d, total_m])
+
+        if icost_rows:
+            ws_ic = wb.create_sheet("Infra Costs")
+            setup_sheet(ws_ic)
+            ic_headers = ["Infrastructure", "Region", "Compartment",
+                          "Category", f"Daily Cost (USD)", f"30-Day Cost (USD)"]
+            ic_widths   = [30, 18, 28, 14, 18, 18]
+            for col, h in enumerate(ic_headers, 1):
+                c = ws_ic.cell(row=1, column=col, value=h)
+                c.fill = PatternFill(fill_type="solid", fgColor=CLR_ICOSTS_HDR)
+                c.font = Font(bold=True, color="FFFFFF")
+                c.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
+            set_col_widths(ws_ic, ic_widths)
+            ws_ic.row_dimensions[1].height = 30
+            ws_ic.freeze_panes = "A2"
+            for i, row_vals in enumerate(icost_rows, 2):
+                alt = CLR_ICOSTS_ALT if (i % 2 == 0) else None
+                for col, v in enumerate(row_vals, 1):
+                    data_cell(ws_ic, i, col, v, fill_hex=alt)
+            ws_ic.auto_filter.ref = ws_ic.dimensions
+
+    # ==========================================================================
+    # Sheet 11 — Costs (only when --include-costs was used)
     # ==========================================================================
     CLR_COSTS_HDR = "7C3AED"
     CLR_COSTS_ALT = "F5F3FF"
@@ -6134,6 +6357,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             )
             sys.exit(1)
 
+    resource_cost_map: dict = {}  # resource_id → per-category costs; populated with --include-costs
     if include_costs:
         if not tenancy_id:
             err_console.print("[yellow]Warning:[/yellow] Cannot fetch costs — tenancy OCID unknown.")
@@ -6142,14 +6366,17 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                 with err_console.status("[bold cyan]Fetching DB cost data from OCI Usage API…", spinner="dots"):
                     _cmap = comp_name_map if "comp_name_map" in dir() else {}
                     cost_map = collect_costs(usage_client, tenancy_id, comp_name_map=_cmap)
+                    resource_cost_map = collect_resource_costs(usage_client, tenancy_id)
                 total_skus = sum(len(v) for v in cost_map.values())
                 err_console.print(
                     f"  Cost data: [bold]{total_skus}[/bold] SKU entries across "
-                    f"{len(cost_map)} compartment(s)"
+                    f"{len(cost_map)} compartment(s), "
+                    f"{len(resource_cost_map)} resource(s)"
                 )
             except Exception as e:
                 err_console.print(f"[yellow]Warning:[/yellow] Cost data unavailable: {e}")
                 cost_map = {}
+                resource_cost_map = {}
 
     total = (len(infras) + len(exascale_vaults) + len(avm_clusters) +
              len(adb_serverless) + len(base_systems))
@@ -6160,10 +6387,11 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         out_console = Console(theme=THEME) if not output_file else None
         render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                     output_file, out_console or Console(theme=THEME), tenancy_name=tenancy_name,
-                    cost_map=cost_map)
+                    cost_map=cost_map, resource_cost_map=resource_cost_map)
     elif fmt == "html":
         render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name, theme=html_theme, cost_map=cost_map)
+                    tenancy_name=tenancy_name, theme=html_theme, cost_map=cost_map,
+                    resource_cost_map=resource_cost_map)
     elif fmt == "csv":
         render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                    tenancy_name=tenancy_name)
@@ -6172,7 +6400,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                     tenancy_name=tenancy_name)
     elif fmt == "xlsx":
         render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name, cost_map=cost_map)
+                    tenancy_name=tenancy_name, cost_map=cost_map, resource_cost_map=resource_cost_map)
     elif fmt == "pdf":
         render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                    tenancy_name=tenancy_name)
