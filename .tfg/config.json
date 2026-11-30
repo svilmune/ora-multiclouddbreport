@@ -1,0 +1,6 @@
+{
+  "level": "light",
+  "base_branch": "main",
+  "test_command": "python3 -m py_compile ora-dbxchecker.py",
+  "scan_command": "python3 scripts/check_secrets.py"
+}

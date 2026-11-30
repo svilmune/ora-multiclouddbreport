@@ -29,6 +29,14 @@ config
 .idea/
 .vscode/
 *.swp
+*.pdf
 
-# Claude Code local instructions
-claude.MD
+# Keys, wallets, env files
+*.p12
+*.sso
+.env*
+
+# tfg
+!.tfg/config.json
+env/*.local.*
+*.tfg-new
