@@ -54,5 +54,5 @@
 ## tfg
 
 - Level: **light**. Review rules: `docs/review/RULES.md` (the reviewers read it; keep this block short).
-- Tests: `python3 -m py_compile ora-dbxchecker.py`. Secret scan: `python3 scripts/check_secrets.py --all` (also runs before each commit).
+- Tests: `python3 -m py_compile ora-dbxchecker.py`. Secret scan: `python3 scripts/check_secrets.py --all`. The pre-commit hook scans staged changes only once hooks are enabled, which is per clone: `git config core.hooksPath .githooks`.
 - Run `/tfg-review` before you push. Findings are handled with `/tfg-triage`.

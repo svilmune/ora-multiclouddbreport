@@ -34,6 +34,12 @@ config
 # Keys, wallets, env files
 *.p12
 *.sso
+*.jks
+*.zip
+Wallet_*
+tnsnames.ora
+sqlnet.ora
+ojdbc.properties
 .env*
 
 # tfg
