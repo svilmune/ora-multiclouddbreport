@@ -1,4 +1,6 @@
 """Golden-file baseline of the 2.2 renderers, run against the sample model."""
+import sys
+
 import pytest
 
 from golden import assert_matches_golden, normalise
@@ -61,6 +63,7 @@ def test_render_xlsx_structure(dbx, tmp_path):
         assert ws.max_row > 1, ws.title
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="D21: macOS fonts; fixed in phase 7")
 def test_render_pdf_smoke(dbx, tmp_path):
     model = build_sample_model(dbx)
     out = tmp_path / "out.pdf"

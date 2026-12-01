@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -13,7 +16,7 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install dependencies
-        run: pip install -r requirements-dev.txt ruff
+        run: pip install -r requirements-dev.txt
       - name: Compile check
         run: python -m py_compile ora-dbxchecker.py
       - name: Tests

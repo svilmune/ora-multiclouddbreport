@@ -252,6 +252,13 @@ Run the tests:
 ~/.venvs/ora-multiclouddbreport/bin/python -m pytest -q
 ```
 
+Regenerate the golden files after an intentional renderer change, and review the golden diff before committing:
+
+```bash
+UPDATE_GOLDEN=1 ~/.venvs/ora-multiclouddbreport/bin/python -m pytest -q tests/test_renderers_baseline.py
+git diff tests/golden
+```
+
 Per-clone setup (enables the pre-commit secret scan and ignores file-mode noise on OneDrive):
 
 ```bash
