@@ -26,7 +26,8 @@ def _database(dbx, name, n, state="AVAILABLE"):
     )
 
 
-def _vm_cluster(dbx, idx, vm_id, db_names, db_start, **extra):
+def _vm_cluster(dbx, idx, vm_id, db_names, db_start, available_updates=None,
+                cloud_providers="OCI (native)", metrics=None):
     nodes = [
         dbx.DBNode(hostname=f"exa-node-{idx}{j}", client_ip=f"192.0.2.{idx * 10 + j}",
                    backup_ip=f"198.51.100.{idx * 10 + j}", lifecycle_state="AVAILABLE",
@@ -52,7 +53,9 @@ def _vm_cluster(dbx, idx, vm_id, db_names, db_start, **extra):
         backup_subnet=dbx.SubnetInfo(name="backup-subnet", cidr_block="198.51.100.0/24"),
         db_nodes=nodes,
         db_homes=[dbx.DBHome(name=f"dbhome{idx}", db_version="19.22.0.0.0", databases=dbs)],
-        **extra,
+        available_updates=available_updates if available_updates is not None else [],
+        cloud_providers=cloud_providers,
+        metrics=metrics,
     )
 
 
