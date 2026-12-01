@@ -15,6 +15,7 @@ env/
 *.json
 *.txt
 !requirements*.txt
+!constraints.txt
 !tests/golden/**
 
 # Local runs and tests

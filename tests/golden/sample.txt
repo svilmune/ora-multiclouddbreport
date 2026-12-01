@@ -14,9 +14,9 @@
 │   Availability Domain    AD-1                                                                                        │
 │   Subscription           N/A                                                                                         │
 │   Updates Available      Up to date                                                                                  │
-│   Next Maintenance       <TS>  QUARTERLY  (ROLLING)  → DB: v23.1.25.0.0 / Storage: v23.1.25.0.0          │
+│   Next Maintenance       2026-07-15 02:00  QUARTERLY  (ROLLING)  → DB: v23.1.25.0.0 / Storage: v23.1.25.0.0          │
 │                          [SCHEDULED]                                                                                 │
-│   Last Maintenance       <TS>  QUARTERLY  SUCCEEDED                                                      │
+│   Last Maintenance       2026-04-15 02:00  QUARTERLY  SUCCEEDED                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭────────────────────────────────────────────────────── Advisory ──────────────────────────────────────────────────────╮
 │ Sample infrastructure for tests                                                                                      │
@@ -316,7 +316,7 @@
                                                                                                                         
   Patch ID                          Description               Action   State       Started            Ended             
  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 
-  ocid1.dbpatch.oc1.iad.example0…   Oct 2025 release update   APPLY    SUCCEEDED   <TS>   <TS>  
+  ocid1.dbpatch.oc1.iad.example0…   Oct 2025 release update   APPLY    SUCCEEDED   2025-10-20 01:00   2025-10-20 01:45  
                                                                                                                         
 
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

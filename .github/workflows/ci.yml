@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install dependencies
-        run: pip install -r requirements-dev.txt
+        run: pip install -r requirements-dev.txt -c constraints.txt
       - name: Compile check
         run: python -m py_compile ora-dbxchecker.py
       - name: Tests

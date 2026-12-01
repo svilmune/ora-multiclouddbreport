@@ -20,8 +20,17 @@ def _model_args(model):
 
 
 def test_normalise_removes_volatile_values():
-    t = "Generated: 30-Nov-2026 17:31:02 | Script last updated: 13-Apr-2026 | 2026-11-30 17:31 | Version 2.2"
-    assert normalise(t) == "Generated: <TS> | Script last updated: <TS> | <TS> | Version <VER>"
+    t = "Generated: 30-Nov-2026 17:31:02 | Script last updated: 13-Apr-2026 | Version 2.2"
+    assert normalise(t) == "Generated: <TS> | Script last updated: <TS> | Version <VER>"
+    assert normalise("Oracle Database Cloud Report  \u2014  30-Nov-2026 17:31:02") == \
+        "Oracle Database Cloud Report  \u2014  <TS>"
+    assert normalise('"generated": "30-Nov-2026 17:31:02"') == '"generated": "<TS>"'
+    assert normalise("<span>Version 2.2</span>") == "<span>Version <VER></span>"
+
+
+def test_normalise_keeps_fixture_timestamps():
+    for bare in ("2026-07-15 02:00", "15-Jul-2026 02:00:00", "2026-07-15T02:00:00"):
+        assert normalise(f"Next Maintenance {bare}") == f"Next Maintenance {bare}"
 
 
 def test_golden_requires_explicit_update(monkeypatch):

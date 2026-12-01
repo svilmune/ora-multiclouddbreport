@@ -29,7 +29,7 @@
       "subscription_id": "N/A",
       "next_maintenance": {
         "display_name": "Quarterly maintenance",
-        "time_scheduled": "<TS>",
+        "time_scheduled": "2026-07-15 02:00",
         "maintenance_type": "SCHEDULED",
         "maintenance_subtype": "QUARTERLY",
         "patching_mode": "ROLLING",
@@ -39,7 +39,7 @@
       },
       "last_maintenance": {
         "display_name": "Previous quarterly maintenance",
-        "time_scheduled": "<TS>",
+        "time_scheduled": "2026-04-15 02:00",
         "maintenance_type": "SCHEDULED",
         "maintenance_subtype": "QUARTERLY",
         "patching_mode": "ROLLING",

@@ -45,7 +45,7 @@ including the OneDrive rule).
    missing is a failure; it is never created silently. Pinned by `test_golden_requires_explicit_update`.
 3. **The sample model drifting from the real dataclasses.** Objects are built with keyword arguments
    only and with no `**kwargs` passthrough, so a renamed field raises `TypeError`.
-4. **Fixture content the secret scan flags.** Pinned by `check_secrets.py --all` in Task 4 and in CI.
+4. **Fixture content the secret scan flags.** Pinned by `check_secrets.py --all` in Task 4 and in CI. CI runs the generic patterns only, because `env/deny_terms.local.txt` is local; the deny-term check runs in the local pre-commit hook.
    The Task 2 commit runs it on the staged files through the pre-commit hook.
 5. **PDF on Linux (CI).** `render_pdf` loads macOS font paths and falls back to core Helvetica
    (D21), which cannot encode non-Latin-1 text. Keep the sample model's strings ASCII. If the PDF
@@ -57,7 +57,7 @@ including the OneDrive rule).
 ### Task 1: Python environment and pytest harness
 
 **Files:**
-- Create: `requirements-dev.txt` with these two lines: `-r requirements.txt` and `pytest>=8.0`
+- Create: `requirements-dev.txt` with `-r requirements.txt` and pinned `pytest`, `rich` and `ruff` (`rich` is pinned because the text golden depends on its layout); `constraints.txt` holds the exact lock of the venv, regenerated with `pip freeze --exclude-editable`
 - Create: `tests/conftest.py`, `tests/test_harness.py`
 - Modify: `.gitignore`:
   - replace `!requirements.txt` with `!requirements*.txt`, because `*.txt` would ignore
@@ -213,7 +213,7 @@ Expected: six report files and six lines in `exit-codes.txt`.
 **Interfaces:**
 - Produces: a CI job named `test` that runs on `push` and `pull_request` on `ubuntu-latest` with
   `actions/setup-python` and Python `3.14`. Its steps:
-  1. `pip install -r requirements-dev.txt ruff`
+  1. `pip install -r requirements-dev.txt -c constraints.txt` (pytest, rich and ruff are pinned in `requirements-dev.txt`; `constraints.txt` pins everything else)
   2. `python -m py_compile ora-dbxchecker.py`
   3. `python -m pytest -q`
   4. `python scripts/check_secrets.py --all`
