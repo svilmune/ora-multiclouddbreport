@@ -14,7 +14,11 @@ env/
 *.csv
 *.json
 *.txt
-!requirements.txt
+!requirements*.txt
+
+# Local runs and tests
+runs/
+.pytest_cache/
 
 # OCI config / credentials
 *.pem
