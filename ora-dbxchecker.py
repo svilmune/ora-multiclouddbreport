@@ -1177,6 +1177,7 @@ class ExadataCollector:
             cluster.metrics = collect_metrics(
                 self.mon, compartment_id, vm.id,
                 namespace="oci_database", include_memory=True,
+                region=self.region, issues=self.issues,
             )
 
         return cluster
@@ -1791,16 +1792,20 @@ def _fmt_num(val) -> str:
 
 
 def collect_metrics(mon_client, compartment_id: str, resource_id: str,
-                    namespace: str, include_memory: bool = False) -> ResourceMetrics:
+                    namespace: str, include_memory: bool = False, *,
+                    region: str, issues: ScanIssueLog) -> ResourceMetrics:
     """Query OCI Monitoring for 7-day CPU / Memory / Storage metrics.
 
     Returns ResourceMetrics with None fields on any API error or empty response.
+    A failing resource is recorded once: the first failing query.
     """
     end_time   = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
     m = ResourceMetrics()
+    recorded = False
 
     def _query(ns, mql):
+        nonlocal recorded
         try:
             resp = mon_client.summarize_metrics_data(
                 compartment_id=compartment_id,
@@ -1814,7 +1819,12 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
             )
             pts = [dp.value for md in resp.data for dp in md.aggregated_datapoints]
             return pts
-        except oci.exceptions.ServiceError:
+        except OCI_CALL_ERRORS as e:
+            log.warning("Metrics query failed for %s: %s", resource_id, _issue_message(e))
+            if not recorded:
+                recorded = True
+                issues.record(e, service="metrics", operation="summarize_metrics_data",
+                              region=region, scope=resource_id)
             return []
 
     cpu_mean_pts = _query(namespace, f'CpuUtilization[1h]{{resourceId="{resource_id}"}}.mean()')
@@ -1839,11 +1849,12 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
 
 
 def collect_costs(usage_client, tenant_id: str,
-                  comp_name_map: dict | None = None) -> dict[str, list[CostEntry]]:
+                  comp_name_map: dict | None = None, *,
+                  issues: ScanIssueLog) -> dict[str, list[CostEntry]]:
     """Query OCI Usage API for DB costs in two windows: last 1 day and last 30 days.
 
     Returns dict mapping compartment_id → list[CostEntry] sorted by 30d cost desc.
-    Returns empty dict on any error — costs are optional and never fatal.
+    Returns empty dict on any error (recorded once) — costs are optional and never fatal.
     """
     now         = datetime.now(timezone.utc)
     today       = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1851,7 +1862,7 @@ def collect_costs(usage_client, tenant_id: str,
     day_start   = today
     month_start = (today - timedelta(days=30))
 
-    def _query(time_start, time_end) -> list:
+    def _query(time_start, time_end) -> list | None:
         try:
             resp = usage_client.request_summarized_usages(
                 oci.usage_api.models.RequestSummarizedUsagesDetails(
@@ -1866,12 +1877,18 @@ def collect_costs(usage_client, tenant_id: str,
                 )
             )
             return resp.data.items if resp.data and resp.data.items else []
-        except oci.exceptions.ServiceError as e:
-            log.warning("Cost API query failed (%s %s): %s", e.status, e.code, e.message)
-            return []
+        except OCI_CALL_ERRORS as e:
+            log.warning("Cost API query failed: %s", _issue_message(e))
+            issues.record(e, service="costs", operation="request_summarized_usages",
+                          region="global", scope="tenancy")
+            return None
 
-    daily_items   = _query(day_start, tomorrow)
+    daily_items = _query(day_start, tomorrow)
+    if daily_items is None:
+        return {}
     monthly_items = _query(month_start, tomorrow)
+    if monthly_items is None:
+        return {}
 
     def _is_db_service(service: str) -> bool:
         s = (service or "").upper()
@@ -1935,7 +1952,8 @@ def _exadata_sku_category(sku_name: str) -> str | None:
     return None
 
 
-def collect_resource_costs(usage_client, tenant_id: str) -> dict[str, dict]:
+def collect_resource_costs(usage_client, tenant_id: str, *,
+                           issues: ScanIssueLog) -> dict[str, dict]:
     """Query OCI Usage API grouped by resourceId for Exadata SKU cost breakdown.
 
     Returns dict mapping resource_id → {
@@ -1944,13 +1962,13 @@ def collect_resource_costs(usage_client, tenant_id: str) -> dict[str, dict]:
         "currency": str,
     }
     Only Exadata SKUs (matching EXADATA_COST_CATEGORIES) are included.
-    Returns {} on any error.
+    Returns {} on any error (recorded once).
     """
     today       = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     tomorrow    = today + timedelta(days=1)
     month_start = today - timedelta(days=30)
 
-    def _query(time_start, time_end) -> list:
+    def _query(time_start, time_end) -> list | None:
         try:
             resp = usage_client.request_summarized_usages(
                 oci.usage_api.models.RequestSummarizedUsagesDetails(
@@ -1964,17 +1982,25 @@ def collect_resource_costs(usage_client, tenant_id: str) -> dict[str, dict]:
                 )
             )
             return resp.data.items if resp.data and resp.data.items else []
-        except oci.exceptions.ServiceError as e:
-            log.warning("Resource cost query failed (%s %s): %s", e.status, e.code, e.message)
-            return []
+        except OCI_CALL_ERRORS as e:
+            log.warning("Resource cost query failed: %s", _issue_message(e))
+            issues.record(e, service="costs", operation="request_summarized_usages",
+                          region="global", scope="tenancy")
+            return None
 
     def _zero_cats() -> dict:
         return {cat: 0.0 for cat, _ in EXADATA_COST_CATEGORIES}
 
     result: dict[str, dict] = {}
 
-    for window, items in [("30d", _query(month_start, tomorrow)),
-                           ("daily", _query(today, tomorrow))]:
+    monthly_items = _query(month_start, tomorrow)
+    if monthly_items is None:
+        return {}
+    daily_items = _query(today, tomorrow)
+    if daily_items is None:
+        return {}
+
+    for window, items in [("30d", monthly_items), ("daily", daily_items)]:
         for item in items:
             cat = _exadata_sku_category(_s(item.sku_name))
             if cat is None:
@@ -2027,7 +2053,10 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
         try:
             s = network_client.get_subnet(subnet_id).data
             info = SubnetInfo(name=_s(s.display_name), cidr_block=_s(s.cidr_block))
-        except oci.exceptions.ServiceError:
+        except OCI_CALL_ERRORS as e:
+            log.warning("Failed to get subnet %s: %s", subnet_id, _issue_message(e))
+            issues.record(e, service="exascale", operation="get_subnet",
+                          region=region, scope=subnet_id)
             info = SubnetInfo()
         subnet_cache[subnet_id] = info
         return info
@@ -2038,10 +2067,10 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
                 db_client.list_exascale_db_storage_vaults,
                 compartment_id=comp_id,
             )
-        except oci.exceptions.ServiceError as e:
-            if e.status in (401, 403, 404):
-                continue
-            log.warning("Failed to list Exascale vaults in %s: %s", comp_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.warning("Failed to list Exascale vaults in %s: %s", comp_id, _issue_message(e))
+            issues.record(e, service="exascale", operation="list_exascale_db_storage_vaults",
+                          region=region, scope=comp_name_map.get(comp_id, comp_id))
             continue
 
         for v in resp.data:
@@ -2088,9 +2117,11 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
                         issues=issues, service="exascale", region=region,
                     )
                     vault.vm_clusters.append(cluster)
-            except oci.exceptions.ServiceError as e:
+            except OCI_CALL_ERRORS as e:
                 log.warning("Failed to list Exascale VM clusters for vault %s: %s",
-                            v.id, e.message)
+                            v.id, _issue_message(e))
+                issues.record(e, service="exascale", operation="list_exadb_vm_clusters",
+                              region=region, scope=v.id)
             vaults.append(vault)
 
     if vaults:
@@ -2104,7 +2135,8 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
 
 def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
                   network_client, is_dedicated: bool, container_id: str = "",
-                  region: str = "N/A") -> "AutonomousDB":
+                  region: str = "N/A", *, issues: ScanIssueLog,
+                  scan_region: str) -> "AutonomousDB":
     """Build an AutonomousDB dataclass from an OCI AutonomousDatabase response object."""
     # Compute: ECPU uses compute_count; OCPU uses cpu_core_count / ocpu_count
     compute_model = _s(getattr(d, "compute_model", None))
@@ -2125,7 +2157,10 @@ def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
             try:
                 s = network_client.get_subnet(subnet_id).data
                 subnet_cache[subnet_id] = _s(s.display_name)
-            except oci.exceptions.ServiceError:
+            except OCI_CALL_ERRORS as e:
+                log.warning("Failed to get subnet %s: %s", subnet_id, _issue_message(e))
+                issues.record(e, service="adb", operation="get_subnet",
+                              region=scan_region, scope=subnet_id)
                 subnet_cache[subnet_id] = subnet_id
         subnet_name = subnet_cache[subnet_id]
 
@@ -2246,7 +2281,7 @@ def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
 def collect_adb(db_client, network_client, compartment_ids: list,
                 comp_name_map: dict, err_console, region: str = "N/A",
                 mon_client=None, include_metrics: bool = False,
-                hide_terminated: bool = True) -> tuple:
+                hide_terminated: bool = True, *, issues: ScanIssueLog) -> tuple:
     """Collect AVM clusters (dedicated ADB) and serverless Autonomous Databases."""
     avm_clusters: list[CloudAutonomousVmCluster] = []
     adb_serverless: list[AutonomousDB] = []
@@ -2306,24 +2341,32 @@ def collect_adb(db_client, network_client, compartment_ids: list,
                                 db_obj = _adb_from_oci(
                                     d, comp_id, comp_name, subnet_cache, network_client,
                                     is_dedicated=True, container_id=c.id,
+                                    issues=issues, scan_region=region,
                                 )
                                 if include_metrics and mon_client:
                                     db_obj.metrics = collect_metrics(
                                         mon_client, comp_id, d.id,
                                         namespace="oci_autonomous_database",
+                                        region=region, issues=issues,
                                     )
                                 container.databases.append(db_obj)
-                        except oci.exceptions.ServiceError as e:
+                        except OCI_CALL_ERRORS as e:
                             log.warning("Failed to list ADBs for container %s: %s",
-                                        c.id, e.message)
+                                        c.id, _issue_message(e))
+                            issues.record(e, service="adb", operation="list_autonomous_databases",
+                                          region=region, scope=c.id)
                         cluster.containers.append(container)
-                except oci.exceptions.ServiceError as e:
+                except OCI_CALL_ERRORS as e:
                     log.warning("Failed to list ACDs for AVM cluster %s: %s",
-                                avm.id, e.message)
+                                avm.id, _issue_message(e))
+                    issues.record(e, service="adb",
+                                  operation="list_autonomous_container_databases",
+                                  region=region, scope=avm.id)
                 avm_clusters.append(cluster)
-        except oci.exceptions.ServiceError as e:
-            if e.status not in (401, 403, 404):
-                log.warning("Failed to list AVM clusters in %s: %s", comp_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.warning("Failed to list AVM clusters in %s: %s", comp_id, _issue_message(e))
+            issues.record(e, service="adb", operation="list_cloud_autonomous_vm_clusters",
+                          region=region, scope=comp_name)
 
         # Serverless ADB (flat list — filter client-side; SDK has no is_dedicated kwarg)
         try:
@@ -2339,16 +2382,19 @@ def collect_adb(db_client, network_client, compartment_ids: list,
                 db_obj = _adb_from_oci(
                     d, comp_id, comp_name, subnet_cache, network_client,
                     is_dedicated=False, container_id="", region=region,
+                    issues=issues, scan_region=region,
                 )
                 if include_metrics and mon_client:
                     db_obj.metrics = collect_metrics(
                         mon_client, comp_id, d.id,
                         namespace="oci_autonomous_database",
+                        region=region, issues=issues,
                     )
                 adb_serverless.append(db_obj)
-        except oci.exceptions.ServiceError as e:
-            if e.status not in (401, 403, 404):
-                log.warning("Failed to list serverless ADB in %s: %s", comp_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.warning("Failed to list serverless ADB in %s: %s", comp_id, _issue_message(e))
+            issues.record(e, service="adb", operation="list_autonomous_databases",
+                          region=region, scope=comp_name)
 
     # Deduplicate by OCID — OCI may return the same resource for both the
     # tenancy root and the sub-compartment that actually owns it.
@@ -2379,10 +2425,21 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
         try:
             s = network_client.get_subnet(subnet_id).data
             info = SubnetInfo(name=_s(s.display_name), cidr_block=_s(s.cidr_block))
-        except oci.exceptions.ServiceError:
+        except OCI_CALL_ERRORS as e:
+            log.warning("Failed to get subnet %s: %s", subnet_id, _issue_message(e))
+            issues.record(e, service="basedb", operation="get_subnet",
+                          region=region, scope=subnet_id)
             info = SubnetInfo()
         subnet_cache[subnet_id] = info
         return info
+
+    def _note(e, operation, scope):
+        """Record a failed per-system call; a 400 means the call is unsupported there."""
+        if isinstance(e, oci.exceptions.ServiceError) and e.status == 400:
+            log.debug("Skipping %s (unsupported for %s): %s", operation, scope, e.message)
+            return
+        log.warning("Failed %s for %s: %s", operation, scope, _issue_message(e))
+        issues.record(e, service="basedb", operation=operation, region=region, scope=scope)
 
     for comp_id in compartment_ids:
         try:
@@ -2390,10 +2447,10 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                 db_client.list_db_systems,
                 compartment_id=comp_id,
             )
-        except oci.exceptions.ServiceError as e:
-            if e.status in (401, 403, 404):
-                continue
-            log.warning("Failed to list DB systems in %s: %s", comp_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.warning("Failed to list DB systems in %s: %s", comp_id, _issue_message(e))
+            issues.record(e, service="basedb", operation="list_db_systems",
+                          region=region, scope=comp_name_map.get(comp_id, comp_id))
             continue
 
         for s_data in resp.data:
@@ -2408,8 +2465,10 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         db_client.get_db_system(s_data.id).data,
                         "storage_volume_performance_mode", None
                     )
-                except oci.exceptions.ServiceError:
-                    pass
+                except OCI_CALL_ERRORS as e:
+                    log.warning("Failed to get DB system %s: %s", s_data.id, _issue_message(e))
+                    issues.record(e, service="basedb", operation="get_db_system",
+                                  region=region, scope=s_data.id)
 
             subnet = _get_subnet(getattr(s_data, "subnet_id", None))
             system = BaseDBSystem(
@@ -2455,7 +2514,10 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                 try:
                     addr = network_client.get_private_ip(ip_id).data.ip_address
                     ip_cache[ip_id] = _s(addr)
-                except oci.exceptions.ServiceError:
+                except OCI_CALL_ERRORS as e:
+                    log.warning("Failed to get private IP %s: %s", ip_id, _issue_message(e))
+                    issues.record(e, service="basedb", operation="get_private_ip",
+                                  region=region, scope=ip_id)
                     ip_cache[ip_id] = "N/A"
                 return ip_cache[ip_id]
 
@@ -2476,9 +2538,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         backup_ip_address=_resolve_ip(getattr(n, "backup_ip_id", None)),
                         software_storage_gb=_s(getattr(n, "software_storage_size_in_gb", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list DB nodes for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_nodes", s_data.id)
 
             # Available patches (OS/GI/DB)
             try:
@@ -2496,9 +2557,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         available_actions=", ".join(avail) if avail else "N/A",
                         time_released=_format_date(getattr(p, "time_released", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list patches for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_system_patches", s_data.id)
 
             # Patch history
             try:
@@ -2516,9 +2576,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         time_started=_format_date(getattr(h, "time_started", None)),
                         time_ended=_format_date(getattr(h, "time_ended", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list patch history for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_system_patch_history_entries", s_data.id)
 
             # Available OS/GI upgrades
             try:
@@ -2532,9 +2591,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         os_version=_s(getattr(u, "os_version", None)),
                         gi_version=_s(getattr(u, "gi_version", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list upgrades for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_system_upgrades", s_data.id)
 
             # Upgrade history
             try:
@@ -2549,15 +2607,14 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         time_started=_format_date(getattr(uh, "time_started", None)),
                         time_ended=_format_date(getattr(uh, "time_ended", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list upgrade history for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_system_upgrade_history_entries", s_data.id)
 
             # 7-day usage metrics (optional)
             if include_metrics and mon_client:
                 system.metrics = collect_metrics(
                     mon_client, comp_id, s_data.id,
-                    namespace="oci_database",
+                    namespace="oci_database", region=region, issues=issues,
                 )
 
             systems.append(system)
@@ -6547,7 +6604,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                 avms, serverless = collect_adb(r_db, r_net, compartment_ids, comp_name_map,
                                                err_console, region=region,
                                                mon_client=r_mon, include_metrics=include_metrics,
-                                               hide_terminated=hide_terminated)
+                                               hide_terminated=hide_terminated, issues=issues)
                 avm_clusters.extend(avms)
                 adb_serverless.extend(serverless)
 
@@ -6594,16 +6651,20 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             try:
                 with err_console.status("[bold cyan]Fetching DB cost data from OCI Usage API…", spinner="dots"):
                     _cmap = comp_name_map if "comp_name_map" in dir() else {}
-                    cost_map = collect_costs(usage_client, tenancy_id, comp_name_map=_cmap)
-                    resource_cost_map = collect_resource_costs(usage_client, tenancy_id)
+                    cost_map = collect_costs(usage_client, tenancy_id, comp_name_map=_cmap,
+                                             issues=issues)
+                    resource_cost_map = collect_resource_costs(usage_client, tenancy_id,
+                                                               issues=issues)
                 total_skus = sum(len(v) for v in cost_map.values())
                 err_console.print(
                     f"  Cost data: [bold]{total_skus}[/bold] SKU entries across "
                     f"{len(cost_map)} compartment(s), "
                     f"{len(resource_cost_map)} resource(s)"
                 )
-            except Exception as e:
+            except Exception as e:  # the one boundary: records, so an OCI status is kept
                 err_console.print(f"[yellow]Warning:[/yellow] Cost data unavailable: {e}")
+                issues.record(e, service="costs", operation="cost aggregation",
+                              region="global", scope="tenancy")
                 cost_map = {}
                 resource_cost_map = {}
 

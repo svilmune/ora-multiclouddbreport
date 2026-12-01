@@ -186,3 +186,89 @@ def test_home_region_lookup_failure_is_recorded_once(dbx, monkeypatch):
     [issue] = issues.items()
     assert (issue.service, issue.operation, issue.scope, issue.region, issue.status) == (
         "discovery", "list_region_subscriptions", "tenancy", "global", "403")
+
+
+# -- Exascale, ADB, Base DB, metrics, costs (Task 3) ---------------------------
+
+RES_ID = "ocid1.autonomousdatabase.oc1..fakeadb"
+SYSTEM_ID = "ocid1.dbsystem.oc1..fakesystem"
+
+
+def _only_issue(issues):
+    [issue] = issues.items()
+    return issue
+
+
+def test_exascale_denied_compartment_recorded(dbx):
+    issues = dbx.ScanIssueLog()
+    db = FakeClient(list_exascale_db_storage_vaults={"c-ok": ok([]),
+                                                     "c-denied": service_error(403)})
+    vaults = dbx.collect_exascale(db, FakeClient(), ["c-ok", "c-denied"],
+                                  {"c-denied": "denied-comp"}, quiet_console(),
+                                  region=REGION, issues=issues)
+    assert vaults == []
+    issue = _only_issue(issues)
+    assert (issue.service, issue.operation, issue.status, issue.scope, issue.region) == (
+        "exascale", "list_exascale_db_storage_vaults", "403", "denied-comp", REGION)
+
+
+def test_adb_timeout_recorded_and_others_collected(dbx):
+    issues = dbx.ScanIssueLog()
+    adb = Model(id=RES_ID, display_name="adb1", db_name="ADB1", lifecycle_state="AVAILABLE",
+                is_dedicated=False)
+    db = FakeClient(list_autonomous_databases={"c1": read_timeout(), "c2": ok([adb])})
+    avms, serverless = dbx.collect_adb(db, FakeClient(), ["c1", "c2"], {}, quiet_console(),
+                                       region=REGION, issues=issues)
+    assert avms == []
+    assert [d.db_id for d in serverless] == [RES_ID]
+    issue = _only_issue(issues)
+    assert (issue.service, issue.operation, issue.status, issue.scope) == (
+        "adb", "list_autonomous_databases", "timeout", "c1")
+
+
+def _db_system():
+    return Model(id=SYSTEM_ID, display_name="sys1", lifecycle_state="AVAILABLE",
+                 storage_volume_performance_mode="BALANCED")
+
+
+def test_basedb_unsupported_400_is_not_an_issue(dbx):
+    issues = dbx.ScanIssueLog()
+    db = FakeClient(list_db_systems={COMP_ID: ok([_db_system()])},
+                    list_db_system_patches=raises(service_error(400)))
+    systems = dbx.collect_base_db(db, FakeClient(), [COMP_ID], {}, quiet_console(),
+                                  region=REGION, issues=issues)
+    assert len(systems) == 1
+    assert len(issues) == 0
+
+
+def test_basedb_denied_patches_recorded(dbx):
+    issues = dbx.ScanIssueLog()
+    db = FakeClient(list_db_systems={COMP_ID: ok([_db_system()])},
+                    list_db_system_patches=raises(service_error(403)))
+    systems = dbx.collect_base_db(db, FakeClient(), [COMP_ID], {}, quiet_console(),
+                                  region=REGION, issues=issues)
+    assert len(systems) == 1
+    issue = _only_issue(issues)
+    assert (issue.service, issue.operation, issue.status, issue.scope) == (
+        "basedb", "list_db_system_patches", "403", SYSTEM_ID)
+
+
+def test_metrics_denied_recorded_once_per_resource(dbx):
+    issues = dbx.ScanIssueLog()
+    mon = FakeClient(summarize_metrics_data=raises(service_error(403)))
+    metrics = dbx.collect_metrics(mon, COMP_ID, RES_ID, namespace="oci_database",
+                                  include_memory=True, region=REGION, issues=issues)
+    assert metrics.avg_cpu_pct is None
+    issue = _only_issue(issues)
+    assert (issue.service, issue.operation, issue.status, issue.scope, issue.region) == (
+        "metrics", "summarize_metrics_data", "403", RES_ID, REGION)
+
+
+def test_costs_denied_returns_empty_and_records(dbx):
+    for func in (dbx.collect_costs, dbx.collect_resource_costs):
+        issues = dbx.ScanIssueLog()
+        usage = FakeClient(request_summarized_usages=raises(service_error(403)))
+        assert func(usage, "ocid1.tenancy.oc1..faketenancy", issues=issues) == {}
+        issue = _only_issue(issues)
+        assert (issue.service, issue.operation, issue.status, issue.region, issue.scope) == (
+            "costs", "request_summarized_usages", "403", "global", "tenancy")

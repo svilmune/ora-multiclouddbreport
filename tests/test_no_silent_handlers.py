@@ -17,6 +17,8 @@ SCOPE = {
     "build_oci_clients", "discover_compartments", "discover_infrastructures",
     "ExadataCollector", "_collect_pdbs_for", "_collect_databases_for",
     "_collect_db_homes_for", "_collect_all",
+    "collect_metrics", "collect_costs", "collect_resource_costs", "collect_exascale",
+    "_adb_from_oci", "collect_adb", "collect_base_db",
 }
 
 CAUGHT = {"ServiceError", "OCI_CALL_ERRORS", "Exception", "BaseException"}
