@@ -32,9 +32,8 @@ def run_main(monkeypatch, tmp_path, *, args, identity=None, db=None, net=None, d
 
     monkeypatch.setattr(dbx, "build_oci_clients", fake_build_oci_clients)
     monkeypatch.setattr(dbx, "build_region_clients", fake_build_region_clients)
-    runner = CliRunner()
-    with runner.isolated_filesystem(temp_dir=tmp_path):
-        return runner.invoke(dbx.main, args, catch_exceptions=False)
+    monkeypatch.chdir(tmp_path)  # report files land in the per-test directory
+    return CliRunner().invoke(dbx.main, args, catch_exceptions=False)
 
 
 def test_cli_smoke(dbx, monkeypatch, tmp_path):
