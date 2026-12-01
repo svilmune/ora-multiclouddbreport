@@ -1,5 +1,6 @@
 """Fakes for OCI SDK calls: responses, errors and a configurable client."""
 import oci
+from circuitbreaker import CircuitBreaker, CircuitBreakerError
 from oci._vendor.requests import exceptions as _vendored
 
 
@@ -23,6 +24,10 @@ def connect_timeout():
 
 def connection_error():
     return oci.exceptions.RequestException(_vendored.ConnectionError("Connection refused"))
+
+
+def circuit_open():
+    return CircuitBreakerError(CircuitBreaker(name="fake-circuit"))
 
 
 class FakeClient:

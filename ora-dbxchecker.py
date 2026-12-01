@@ -134,6 +134,7 @@ from typing import Optional
 
 import click
 import oci
+from circuitbreaker import CircuitBreakerError  # oci dependency
 from oci.pagination import list_call_get_all_results
 from rich import box
 from rich.console import Console
@@ -615,6 +616,7 @@ OCI_CALL_ERRORS = (
     oci.exceptions.ServiceError,
     oci.exceptions.RequestException,
     oci.exceptions.ConnectTimeout,
+    CircuitBreakerError,  # raised by SDK clients while the breaker is open after sustained 429/5xx
 )
 
 ISSUE_MESSAGE_LIMIT = 300
@@ -631,7 +633,7 @@ class ScanIssue:
 
 
 def issue_status(exc: BaseException) -> str:
-    """Classify an exception as an HTTP status, "timeout", "connection" or "error"."""
+    """Classify an exception as an HTTP status, "timeout", "connection", "circuit-open" or "error"."""
     if isinstance(exc, oci.exceptions.ServiceError):
         return str(exc.status)
     if isinstance(exc, oci.exceptions.ConnectTimeout):
@@ -641,6 +643,8 @@ def issue_status(exc: BaseException) -> str:
         if isinstance(inner, oci._vendor.requests.exceptions.Timeout):
             return "timeout"
         return "connection"
+    if isinstance(exc, CircuitBreakerError):
+        return "circuit-open"
     return "error"
 
 
@@ -5944,7 +5948,7 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
                 c.font = Font(bold=True, color="FFFFFF")
                 c.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
             set_col_widths(ws_cost, cost_widths)
-            ws_cost.row_dimensions[1].height = 30
+            ws_cost.row_dimensions[hdr_row].height = 30
             ws_cost.freeze_panes = f"A{hdr_row + 1}"
 
             for i, row_vals in enumerate(all_cost_rows, hdr_row + 1):
@@ -6693,7 +6697,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                                          issues=issues, region=ocid_region)
             try:
                 infras.append(collector.collect_infrastructure(ocid, comp_id, region=ocid_region))
-            except OCI_CALL_ERRORS as e:  # its unguarded re-fetch; same label as _collect_all
+            except OCI_CALL_ERRORS as e:  # its unguarded re-fetch; same issue label as _collect_all, OCI errors only (no bare Exception here)
                 log.debug("Failed to collect infra %s: %s", ocid, _issue_message(e))
                 issues.record(e, service="exadata", operation="collect_infrastructure",
                               region=ocid_region, scope=ocid)
@@ -6874,7 +6878,8 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         err_console.print("[green]Done.[/green]")
 
     if len(issues) > 0:
-        print_issue_summary(err_console, issues, fmt, output_file)
+        # Always shown: --quiet must not hide a partial failure (CSV has no issues section).
+        print_issue_summary(Console(stderr=True, theme=THEME), issues, fmt, output_file)
     sys.exit(exit_code_for(issues, total))
 
 

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from rich.console import Console
 
-from fakes import FakeClient, ok, read_timeout, service_error
+from fakes import FakeClient, circuit_open, ok, read_timeout, service_error
 
 REGION = "us-ashburn-1"
 VM_ID = "ocid1.cloudvmcluster.oc1..fakevm"
@@ -54,6 +54,17 @@ def test_denied_compartment_is_recorded(dbx):
     [issue] = issues.items()
     assert (issue.service, issue.operation, issue.scope, issue.status, issue.region) == (
         "exadata", "list_cloud_exadata_infrastructures", "denied-comp", "404", REGION)
+
+
+def test_open_circuit_in_one_compartment_does_not_abort(dbx):
+    issues = dbx.ScanIssueLog()
+    db = FakeClient(list_cloud_exadata_infrastructures={"c-ok": ok([]),
+                                                        "c-open": circuit_open()})
+    refs = dbx.discover_infrastructures(db, ["c-ok", "c-open"], quiet_console(),
+                                        issues=issues, region=REGION, comp_name_map={})
+    assert refs == []
+    [issue] = issues.items()
+    assert (issue.operation, issue.status) == ("list_cloud_exadata_infrastructures", "circuit-open")
 
 
 def test_timeout_in_one_compartment_does_not_abort(dbx):

@@ -85,7 +85,7 @@ def test_issues_shown(dbx, tmp_path, monkeypatch, fmt):
         assert "list_cloud_vm_clusters" in text
     if fmt == "html":
         assert '<div class="section" id="scan-issues"><h2>Scan issues</h2>' in text
-        assert text.index('id="scan-issues"') < text.index('<div class="section"', text.index('id="scan-issues"') + 10)
+        assert text.index('<div class="section"') == text.index('<div class="section" id="scan-issues">')
         assert "<details>" in text
 
 

@@ -106,9 +106,9 @@ The report lists the OCI calls that failed (denied, missing or timed-out), or sa
 - XLSX: a `Scan Issues` sheet;
 - CSV: not yet; it gets the list in a later release. Use `--format json` or `xlsx` for the full list.
 
-When issues exist, a grouped summary (at most 10 rows) is also printed to stderr.
+When issues exist, a grouped summary (at most 10 rows) is also printed to stderr, even with `--quiet`.
 
-On exit 4 the requested report is still written, holding the scan issues and an empty inventory. A scan that finds no resources and has no issues exits 0 without writing a report ("No database resources found.").
+On exit 4 the requested report is still written, holding the scan issues and an empty inventory (except CSV, see above). A scan that finds no resources and has no issues exits 0 without writing a report ("No database resources found.").
 
 ### Options
 

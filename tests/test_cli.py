@@ -235,6 +235,26 @@ def test_csv_run_prints_summary_and_csv_pointer(dbx, monkeypatch, tmp_path):
     assert "See the Scan issues section" not in result.stderr
 
 
+def test_quiet_csv_still_prints_issue_summary(dbx, monkeypatch, tmp_path):
+    from fakes import service_error
+    db = FakeClient(list_cloud_exadata_infrastructures={FAKE_TENANCY: service_error(403)})
+    result = run_main(monkeypatch, tmp_path, identity=FakeClient(**IDENTITY), db=db,
+                      args=["--tenancy", "--type", "exadata", "--format", "csv", "--quiet",
+                            "--output", "out.csv"])
+    assert result.exit_code == 4, result.stderr
+    assert "  exadata list_cloud_exadata_infrastructures 403 x1" in result.stderr
+    assert "Scan incomplete: 1 issue(s)" in result.stderr
+    assert "Report written to" not in result.stderr  # other --quiet behaviour unchanged
+
+
+def test_quiet_without_issues_prints_no_summary(dbx, monkeypatch, tmp_path):
+    result = run_main(monkeypatch, tmp_path, identity=FakeClient(**IDENTITY),
+                      args=["--tenancy", "--type", "exadata", "--format", "csv", "--quiet",
+                            "--output", "out.csv"])
+    assert result.exit_code == 0, result.stderr
+    assert "Scan incomplete" not in result.stderr
+
+
 def test_html_run_points_at_section(dbx, monkeypatch, tmp_path):
     from fakes import service_error
     db = FakeClient(list_cloud_exadata_infrastructures={FAKE_TENANCY: service_error(403)})

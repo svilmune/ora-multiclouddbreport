@@ -21,7 +21,7 @@ SCOPE = {
     "_adb_from_oci", "collect_adb", "collect_base_db", "main",
 }
 
-CAUGHT = {"ServiceError", "RequestException", "ConnectTimeout", "ClientError",
+CAUGHT = {"ServiceError", "RequestException", "ConnectTimeout", "ClientError", "CircuitBreakerError",
           "OCI_CALL_ERRORS", "Exception", "BaseException"}
 MARKER = re.compile(r"#\s*scan-issue: ignore \(.+\)")
 

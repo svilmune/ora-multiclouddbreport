@@ -2,7 +2,7 @@ import threading
 
 import pytest
 
-from fakes import connect_timeout, connection_error, read_timeout, service_error
+from fakes import circuit_open, connect_timeout, connection_error, read_timeout, service_error
 
 
 def test_status_of_service_error(dbx):
@@ -84,3 +84,8 @@ def test_fake_client_behaviour():
     assert c.list_other().data == []
     with pytest.raises(AttributeError):
         c.get_other
+
+
+def test_status_of_open_circuit(dbx):
+    assert dbx.issue_status(circuit_open()) == "circuit-open"
+    assert isinstance(circuit_open(), dbx.OCI_CALL_ERRORS)
