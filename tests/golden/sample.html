@@ -1,0 +1,1080 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Oracle Database Cloud Report</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    /* Accent */
+    --primary:        #00ccff;
+    --primary-light:  rgba(0,204,255,0.10);
+    --primary-border: rgba(0,204,255,0.28);
+    /* State: available */
+    --teal:        #1ed9a0;
+    --teal-light:  rgba(30,217,160,0.10);
+    --teal-border: rgba(30,217,160,0.30);
+    /* State: stopped */
+    --orange:        #ff5a5a;
+    --orange-light:  rgba(255,90,90,0.10);
+    --orange-border: rgba(255,90,90,0.30);
+    /* State: other */
+    --amber:        #f7aa30;
+    --amber-light:  rgba(247,170,48,0.10);
+    --amber-border: rgba(247,170,48,0.30);
+    /* Surfaces */
+    --surface:  #131d35;
+    --surface-alt: #1e2d4a;
+    --border:   rgba(255,255,255,0.07);
+    /* Text */
+    --text:  #d8e3f5;
+    --muted: #6e89b0;
+    --faint: #334466;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #07091a;
+    background-image: linear-gradient(rgba(0,204,255,0.025) 1px, transparent 1px),
+                      linear-gradient(90deg, rgba(0,204,255,0.025) 1px, transparent 1px);
+    background-size: 48px 48px;
+    color: var(--text);
+    line-height: 1.6;
+    padding-top: 52px;
+    min-height: 100vh;
+  }
+  /* === NAV === */
+  #report-nav {
+    position: fixed; top: 0; left: 0; right: 0; height: 48px;
+    background: rgba(7,9,26,0.88);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid rgba(0,204,255,0.15);
+    display: flex; align-items: center;
+    padding: 0 20px; gap: 4px;
+    z-index: 100; overflow-x: auto; white-space: nowrap;
+    box-shadow: 0 1px 24px rgba(0,0,0,0.5);
+  }
+  #report-nav-title {
+    font-family: 'Syne', sans-serif; font-weight: 700; font-size: .86em;
+    color: var(--primary); margin-right: 14px; flex-shrink: 0;
+    letter-spacing: .04em; text-transform: uppercase;
+  }
+  .nav-link {
+    color: var(--muted); font-size: .77em; font-family: 'IBM Plex Sans', sans-serif;
+    font-weight: 500; text-decoration: none; padding: 3px 10px;
+    border-radius: 4px; flex-shrink: 0;
+    border: 1px solid transparent;
+    transition: background .15s, color .15s, border-color .15s;
+  }
+  .nav-link:hover, .nav-link.active {
+    background: var(--primary-light); color: var(--primary);
+    border-color: var(--primary-border); text-decoration: none;
+  }
+  .nav-controls {
+    margin-left: auto; display: flex; gap: 6px; flex-shrink: 0;
+    padding-left: 14px; border-left: 1px solid rgba(255,255,255,0.08);
+    align-items: center;
+  }
+  .nav-btn {
+    background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 4px; padding: 3px 12px; font-size: .75em;
+    font-family: 'IBM Plex Sans', sans-serif; cursor: pointer; color: var(--muted);
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  .nav-btn:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-light); }
+  #report-search {
+    background: rgba(255,255,255,0.05); border: 1px solid rgba(0,204,255,0.20);
+    border-radius: 20px; padding: 3px 14px; color: var(--text);
+    font-size: .78em; font-family: 'IBM Plex Sans', sans-serif;
+    outline: none; width: 160px; transition: all .2s;
+  }
+  #report-search:focus {
+    border-color: var(--primary); background: var(--primary-light);
+    box-shadow: 0 0 12px rgba(0,204,255,0.15); width: 210px;
+  }
+  #report-search::placeholder { color: var(--faint); }
+  /* === LAYOUT === */
+  .report-container { max-width: 1280px; margin: 0 auto; padding: 28px; }
+  h1 {
+    font-family: 'Syne', sans-serif; font-weight: 700; font-size: 1.9em;
+    color: #fff; letter-spacing: -.01em; margin-bottom: 12px;
+  }
+  h1::after {
+    content: ''; display: block; height: 2px; width: 56px; margin-top: 8px;
+    background: linear-gradient(90deg, var(--primary), transparent);
+  }
+  h2 {
+    font-family: 'Syne', sans-serif; font-weight: 600; font-size: 1.12em;
+    color: var(--text); letter-spacing: 0;
+    padding-bottom: 8px; margin: 20px 0 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  h3 {
+    font-family: 'Syne', sans-serif; font-weight: 600; font-size: .88em;
+    color: var(--muted); margin: 16px 0 8px 0;
+    letter-spacing: .04em; text-transform: uppercase;
+  }
+  h4 {
+    font-family: 'Syne', sans-serif; font-weight: 600; font-size: .88em;
+    color: var(--primary); margin: 10px 0 6px 0; letter-spacing: 0;
+  }
+  /* === SECTION CARDS === */
+  .section {
+    background: #0d1428; border: 1px solid var(--border);
+    border-radius: 12px; padding: 24px; margin-bottom: 24px;
+    position: relative; overflow: hidden;
+    box-shadow: 0 4px 40px rgba(0,0,0,0.45);
+    transition: box-shadow .25s;
+  }
+  .section::before {
+    content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+    background: linear-gradient(90deg, transparent 0%, var(--primary) 40%, var(--teal) 75%, transparent 100%);
+    opacity: .7;
+  }
+  .section:hover { box-shadow: 0 6px 56px rgba(0,0,0,0.55), 0 0 0 1px rgba(0,204,255,0.07); }
+  .section > h2:first-child { margin-top: 0; }
+  .sub-section {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 14px 18px; margin: 12px 0;
+    transition: border-color .2s;
+  }
+  .sub-section:hover { border-color: rgba(0,204,255,0.15); }
+  /* === TABLES === */
+  table { width: 100%; border-collapse: collapse; margin: 8px 0; }
+  table td { padding: 7px 14px; border-bottom: 1px solid rgba(255,255,255,0.04); vertical-align: top; font-size: .9em; }
+  table tr:nth-child(even) { background: rgba(255,255,255,0.02); }
+  table tr:hover { background: rgba(0,204,255,0.04); }
+  td.label {
+    font-weight: 600; color: var(--muted); white-space: nowrap; width: 210px;
+    font-size: .85em;
+  }
+  /* === BADGES === */
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-family: 'IBM Plex Sans', sans-serif; font-weight: 700; font-size: .82em;
+    padding: 3px 12px; border-radius: 999px; border: 1px solid transparent; letter-spacing: .02em;
+  }
+  .badge-available { color: var(--teal); background: var(--teal-light); border-color: var(--teal-border); box-shadow: 0 0 10px rgba(30,217,160,0.15); }
+  .badge-stopped   { color: var(--orange); background: var(--orange-light); border-color: var(--orange-border); }
+  .badge-other     { color: var(--amber); background: var(--amber-light); border-color: var(--amber-border); }
+  .state-available { color: var(--teal); font-weight: 700; }
+  .state-stopped   { color: var(--orange); font-weight: 700; }
+  .state-other     { color: var(--amber); font-weight: 700; }
+  /* === DETAILS / SUMMARY === */
+  details { margin: 10px 0; border: 1px solid var(--border); border-radius: 8px; }
+  summary {
+    cursor: pointer; font-family: 'Syne', sans-serif; font-weight: 700;
+    font-size: .88em; padding: 9px 16px; color: var(--primary);
+    letter-spacing: .04em; background: rgba(0,204,255,0.04);
+    user-select: none; list-style: none; display: flex; align-items: center; gap: 8px;
+    transition: background .15s; border-radius: 8px; line-height: 1.6;
+  }
+  details[open] > summary { border-radius: 8px 8px 0 0; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before {
+    content: '\25B6'; font-size: .62em; color: var(--primary);
+    transition: transform .2s; flex-shrink: 0;
+  }
+  details[open] summary::before { transform: rotate(90deg); }
+  summary:hover { background: rgba(0,204,255,0.09); }
+  details > *:not(summary) { padding: 8px 12px; background: rgba(0,0,0,0.2); animation: slide-in .18s ease; }
+  @keyframes slide-in { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
+  /* === CONN-STRINGS / TOOL CONFIG === */
+  .conn-string {
+    font-family: 'IBM Plex Mono', 'SFMono-Regular', Consolas, monospace;
+    font-size: .82em; word-break: break-all;
+    background: rgba(0,0,0,0.25); border: 1px solid rgba(0,204,255,0.10);
+    padding: 5px 10px; border-radius: 5px;
+    display: flex; align-items: flex-start; gap: 8px; margin: 3px 0;
+    color: rgba(0,204,255,0.82);
+    transition: background .15s, border-color .15s;
+  }
+  .conn-string:hover { background: rgba(0,204,255,0.05); border-color: rgba(0,204,255,0.22); }
+  .conn-string span { flex: 1; }
+  .copy-btn {
+    flex-shrink: 0; background: rgba(0,204,255,0.08);
+    border: 1px solid rgba(0,204,255,0.25); border-radius: 999px;
+    padding: 2px 12px; font-size: .74em; font-family: 'IBM Plex Sans', sans-serif;
+    font-weight: 600; cursor: pointer; color: var(--primary); line-height: 1.7;
+    transition: all .15s;
+  }
+  .copy-btn:hover { background: rgba(0,204,255,0.18); border-color: var(--primary); box-shadow: 0 0 10px rgba(0,204,255,0.2); }
+  .copy-btn.copied { background: var(--teal-light); border-color: var(--teal-border); color: var(--teal); }
+  /* === MISC === */
+  .report-tenancy {
+    font-family: 'Syne', sans-serif; font-size: 1em; font-weight: 700;
+    color: var(--primary); background: var(--primary-light);
+    border: 1px solid var(--primary-border); border-radius: 6px;
+    padding: 6px 16px; display: inline-block; margin-bottom: 8px; letter-spacing: .04em;
+  }
+  .report-meta { color: var(--faint); font-size: .88em; margin-bottom: 20px; }
+  .report-footer {
+    border-top: 1px solid var(--border); margin-top: 36px; padding-top: 14px;
+    color: var(--faint); font-size: .8em;
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px;
+  }
+  .warning {
+    background: var(--amber-light); border: 1px solid var(--amber-border);
+    border-radius: 6px; color: var(--amber); font-weight: 600; padding: 8px 16px; margin: 10px 0;
+  }
+  .node-detail {
+    display: inline-block; background: var(--primary-light);
+    border: 1px solid var(--primary-border); border-radius: 4px;
+    padding: 2px 8px; margin: 2px 4px 2px 0; font-size: .9em; color: var(--primary);
+  }
+  a { color: var(--primary); text-decoration: none; }
+  a:hover { color: #6ee7ff; text-decoration: underline; }
+  /* === REGION === */
+  .region-section { border-left: 3px solid var(--primary); padding-left: 20px; margin: 32px 0; }
+  .region-heading {
+    font-family: 'Syne', sans-serif; font-weight: 700; font-size: 1.28em;
+    color: var(--primary); padding-bottom: 8px; margin: 0 0 18px 0;
+    border-bottom: 1px solid var(--primary-border); letter-spacing: 0;
+  }
+  /* === METRICS === */
+  .metrics-section { background: var(--primary-light); border: 1px solid var(--primary-border); border-radius: 8px; padding: 14px 18px; margin: 12px 0; }
+  .metrics-section h3 { color: var(--primary); margin: 0 0 8px 0; font-size: .92em; }
+  /* ── Cost Summary ──────────────────────────────────── */
+  #cost-summary { margin-top: 2rem; }
+  .cost-compartment { margin: 1.5rem 0 2rem; padding: 1rem 1.2rem;
+      border-left: 4px solid var(--primary); background: var(--surface); border-radius: 6px; }
+  .cost-compartment-name { font-size: 1.05rem; color: var(--primary); margin: 0 0 .6rem; }
+  .cost-infra-list { margin: .2rem 0 .8rem 1.2rem; padding: 0; font-size: .88rem; color: var(--muted); }
+  .cost-infra-list li { margin-bottom: .2rem; }
+  .cost-no-infra { font-size: .85rem; color: var(--muted); font-style: italic; margin: 0 0 .6rem; }
+  .cost-table { width: 100%; border-collapse: collapse; font-size: .85rem; margin-top: .5rem; }
+  .cost-table th { background: var(--primary); color: #fff; padding: .4rem .7rem; text-align: left; }
+  .cost-table th.num, .cost-table td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .cost-table td { padding: .35rem .7rem; border-bottom: 1px solid var(--border); }
+  .cost-table tr.alt td { background: var(--surface-alt); }
+  .cost-table tr.total-row td { border-top: 2px solid var(--border); font-weight: 600; background: var(--surface-alt); }
+  /* === TOPOLOGY === */
+  .topo-root { display: flex; flex-direction: column; gap: 16px; }
+  .topo-infra { border: 1px solid var(--primary-border); border-radius: 10px; padding: 16px 18px; background: var(--surface); }
+  .topo-infra-header { font-family: 'Syne', sans-serif; font-weight: 600; font-size: 1em; color: var(--text); margin-bottom: 10px; }
+  .topo-infra-meta { font-weight: 400; font-size: .84em; color: var(--muted); margin-left: 10px; }
+  .topo-clusters-label { font-size: .7em; font-weight: 600; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin-bottom: 8px; }
+  .topo-clusters { display: flex; flex-wrap: wrap; gap: 12px; }
+  .topo-cluster {
+    border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;
+    background: #0d1428; min-width: 200px; text-decoration: none; color: inherit;
+    transition: box-shadow .2s, border-color .2s, transform .2s; display: block;
+  }
+  .topo-cluster:hover { box-shadow: 0 4px 24px rgba(0,204,255,0.18); border-color: var(--primary-border); transform: translateY(-2px); text-decoration: none; }
+  .topo-cluster-name { font-family: 'Syne', sans-serif; font-weight: 600; font-size: .92em; color: var(--text); margin-bottom: 4px; }
+  .topo-cluster-state { font-size: .8em; margin-bottom: 6px; font-weight: 600; }
+  .topo-cluster-stats { font-size: .8em; color: var(--muted); margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .topo-subnet { font-size: .78em; margin-bottom: 6px; }
+  .topo-subnet-label { display: inline-block; font-size: .7em; font-weight: 700; color: #000; background: var(--primary); border-radius: 3px; padding: 1px 6px; margin-bottom: 3px; text-transform: uppercase; letter-spacing: .05em; }
+  .topo-subnet-name { color: var(--text); display: block; word-break: break-word; }
+  .topo-subnet-cidr { font-family: 'IBM Plex Mono', monospace; font-size: .85em; color: var(--primary); display: block; }
+  .topo-db-badge { display: inline-block; margin-top: 8px; font-size: .76em; background: var(--primary-light); color: var(--primary); border-radius: 4px; padding: 2px 8px; }
+  /* === NODE CARDS === */
+  .node-cards { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; }
+  .node-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px; min-width: 240px; flex: 1 1 240px; background: var(--surface); transition: border-color .2s; }
+  .node-card:hover { border-color: var(--primary-border); }
+  .node-card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--border); gap: 8px; }
+  .node-hostname { font-family: 'Syne', sans-serif; font-weight: 600; font-size: .92em; color: var(--text); word-break: break-all; }
+  .node-card-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; }
+  .node-kv { display: flex; flex-direction: column; }
+  .node-k { font-size: .68em; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  .node-v { font-size: .86em; color: var(--text); word-break: break-all; }
+  /* === SEARCH FILTER === */
+  .sub-section.search-hidden { display: none; }
+  /* === RESPONSIVE === */
+  @media (max-width: 768px) {
+    body { padding-top: 0; } #report-nav { display: none; }
+    td.label { width: auto; display: block; font-size: .72em; padding-bottom: 2px; }
+    table td { display: block; width: 100%; }
+    .section { padding: 16px; } .report-container { padding: 16px; }
+  }
+  /* === PRINT (light fallback) === */
+  @media print {
+    body { padding-top: 0; background: #fff; color: #000; background-image: none; }
+    #report-nav { display: none; }
+    .section { break-inside: avoid; box-shadow: none; border: 1px solid #ccc; background: #fff; }
+    .section::before { display: none; }
+    .sub-section { background: #f5f5f5; }
+    h1, h2, h3, h4 { font-family: sans-serif; color: #000; }
+    h1::after { background: #000; }
+    td.label { color: #444; }
+    .badge-available { color: #0a7a50; background: #e0fff4; border-color: #0a7a50; box-shadow: none; }
+    .badge-stopped   { color: #a00; background: #ffe0e0; border-color: #a00; }
+    .badge-other     { color: #7a4a00; background: #fff3cd; border-color: #7a4a00; }
+    .conn-string { color: #333; background: #f5f5f5; border-color: #ccc; }
+    details { display: block !important; border: 1px solid #ddd; }
+    details > * { display: block !important; background: #fff; }
+    summary { background: #f0f0f0; color: #0050a0; }
+    summary::before { display: none; }
+    .copy-btn { display: none; }
+    a { color: #0050a0; }
+  }
+</style>
+<style>
+  /* === LIGHT THEME OVERRIDES === */
+  body {
+    background-color: #f8fafc;
+    background-image: linear-gradient(rgba(37,99,235,0.04) 1px, transparent 1px),
+                      linear-gradient(90deg, rgba(37,99,235,0.04) 1px, transparent 1px);
+    background-size: 48px 48px;
+  }
+  :root {
+    --primary:        #2563eb;
+    --primary-light:  #dbeafe;
+    --primary-border: #93c5fd;
+    --teal:        #0d9488;
+    --teal-light:  #ccfbf1;
+    --teal-border: #5eead4;
+    --orange:        #dc2626;
+    --orange-light:  #fee2e2;
+    --orange-border: #fca5a5;
+    --amber:        #92400e;
+    --amber-light:  #fef3c7;
+    --amber-border: #fcd34d;
+    --surface:  #f1f5f9;
+    --surface-alt: #e2e8f0;
+    --border:   #e2e8f0;
+    --text:  #1e293b;
+    --muted: #64748b;
+    --faint: #94a3b8;
+  }
+  #report-nav {
+    background: rgba(255,255,255,0.92);
+    border-bottom: 1px solid #e2e8f0;
+    box-shadow: 0 1px 8px rgba(0,0,0,0.08);
+  }
+  #report-nav-title { color: var(--primary); }
+  .nav-link { color: var(--muted); border-color: transparent; }
+  .nav-link:hover, .nav-link.active { background: var(--primary-light); color: var(--primary); border-color: var(--primary-border); }
+  .nav-btn { background: #fff; border-color: #e2e8f0; color: var(--muted); }
+  .nav-btn:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-light); }
+  #report-search { background: #fff; border-color: #93c5fd; color: var(--text); }
+  #report-search:focus { border-color: var(--primary); background: var(--primary-light); box-shadow: 0 0 10px rgba(37,99,235,0.12); }
+  #report-search::placeholder { color: var(--faint); }
+  h1 { color: #0f172a; }
+  h1::after { background: linear-gradient(90deg, var(--primary), transparent); }
+  h2 { color: var(--text); border-bottom-color: #e2e8f0; }
+  h3 { color: #475569; }
+  h4 { color: var(--primary); }
+  .section { background: #fff; border-color: #e2e8f0; box-shadow: 0 1px 4px rgba(0,0,0,0.06), 0 4px 16px rgba(0,0,0,0.03); }
+  .section::before { background: linear-gradient(90deg, transparent, var(--primary), var(--teal), transparent); }
+  .section:hover { box-shadow: 0 4px 24px rgba(0,0,0,0.09); }
+  .sub-section { background: var(--surface); border-color: #e2e8f0; }
+  .sub-section:hover { border-color: #93c5fd; }
+  table td { border-bottom-color: #f1f5f9; }
+  table tr:nth-child(even) { background: #f8fafc; }
+  table tr:hover { background: #eff6ff; }
+  td.label { color: #475569; }
+  .badge-available { box-shadow: none; }
+  details { border-color: #e2e8f0; }
+  summary { background: #f0f7ff; color: var(--primary); }
+  summary::before { color: var(--primary); }
+  details[open] > *:not(summary) { background: #f8fafc; }
+  summary:hover { background: #dbeafe; }
+  .conn-string { background: #f8fafc; border-color: #dbeafe; color: #1d4ed8; }
+  .conn-string:hover { background: #eff6ff; border-color: #93c5fd; }
+  .copy-btn { background: #dbeafe; border-color: #93c5fd; color: var(--primary); }
+  .copy-btn:hover { background: #bfdbfe; border-color: var(--primary); box-shadow: 0 0 8px rgba(37,99,235,0.15); }
+  .topo-cluster { background: #fff; border-color: #e2e8f0; }
+  .topo-cluster:hover { box-shadow: 0 4px 16px rgba(37,99,235,0.15); border-color: #93c5fd; }
+  .node-card { background: var(--surface); border-color: #e2e8f0; }
+  .node-card:hover { border-color: #93c5fd; }
+  .region-section { border-left-color: var(--primary); }
+  .region-heading { color: var(--primary); border-bottom-color: #93c5fd; }
+  .report-tenancy { color: var(--primary); background: var(--primary-light); border-color: var(--primary-border); }
+  .report-footer { border-top-color: #e2e8f0; }
+  .metrics-section { background: var(--primary-light); border-color: var(--primary-border); }
+  .node-detail { background: #eff6ff; border-color: #93c5fd; color: var(--primary); }
+  a { color: var(--primary); } a:hover { color: #1d4ed8; }
+</style>
+<script>
+function copyConn(btn) {
+  var text = btn.getAttribute("data-conn");
+  var orig = btn.textContent;
+  navigator.clipboard.writeText(text).then(function() {
+    btn.textContent = "Copied!";
+    btn.classList.add("copied");
+    setTimeout(function() { btn.textContent = orig; btn.classList.remove("copied"); }, 1500);
+  }).catch(function() {
+    btn.textContent = "Error"; setTimeout(function() { btn.textContent = orig; }, 1500);
+  });
+}
+function toggleAll(open) {
+  document.querySelectorAll('details').forEach(function(d) { d.open = open; });
+}
+function filterReport(q) {
+  q = q.toLowerCase().trim();
+  document.querySelectorAll('.sub-section').forEach(function(el) {
+    el.classList.toggle('search-hidden', !!(q && !el.textContent.toLowerCase().includes(q)));
+  });
+  document.querySelectorAll('.section').forEach(function(sec) {
+    var subs = sec.querySelectorAll('.sub-section');
+    if (!subs.length) return;
+    var anyVisible = !q || Array.from(subs).some(function(s) { return !s.classList.contains('search-hidden'); });
+    sec.style.display = anyVisible ? '' : 'none';
+  });
+}
+document.addEventListener('DOMContentLoaded', function() {
+  var nav = document.getElementById('report-nav');
+  var ctrl = document.querySelector('.nav-controls');
+  var i = 0;
+  var headings = [];
+  document.querySelectorAll('.section > h2, .region-heading').forEach(function(h) {
+    if (!h.id) { h.id = 'nav-s' + (i++); }
+    var a = document.createElement('a');
+    a.className = 'nav-link'; a.href = '#' + h.id;
+    var txt = h.textContent.trim();
+    a.textContent = txt.length > 32 ? txt.slice(0, 30) + '…' : txt;
+    a.title = txt;
+    nav.insertBefore(a, ctrl);
+    headings.push({ el: h, link: a });
+  });
+  if ('IntersectionObserver' in window && headings.length) {
+    var activeLink = null;
+    var obs = new IntersectionObserver(function(entries) {
+      entries.forEach(function(e) {
+        if (e.isIntersecting) {
+          if (activeLink) activeLink.classList.remove('active');
+          var found = headings.find(function(h) { return h.el === e.target; });
+          if (found) { found.link.classList.add('active'); activeLink = found.link; }
+        }
+      });
+    }, { rootMargin: '-10% 0px -80% 0px', threshold: 0 });
+    headings.forEach(function(h) { obs.observe(h.el); });
+  }
+});
+</script>
+</head>
+<body>
+<nav id="report-nav">
+  <span id="report-nav-title">Oracle DB Cloud</span>
+  <div class="nav-controls">
+    <input type="search" id="report-search" placeholder="Filter…" oninput="filterReport(this.value)">
+    <button class="nav-btn" onclick="toggleAll(true)">Expand all</button>
+    <button class="nav-btn" onclick="toggleAll(false)">Collapse all</button>
+  </div>
+</nav>
+<div class="report-container">
+  <h1>Oracle Database Cloud Report</h1>
+  <p class="report-tenancy">Tenancy: example-tenancy</p>
+  <p class="report-meta">Generated: <TS></p>
+  <div class="section">
+    <h2>Deployment Topology</h2>
+    <div class="topo-root">
+      <div class="topo-infra">
+        <div class="topo-infra-header">exa-infra-01<span class="topo-infra-meta">Exadata.X9M &middot; AD-1</span></div>
+        <div class="topo-clusters-label">VM Clusters</div>
+        <div class="topo-clusters">
+          <a class="topo-cluster" href="#vm-ocid1.cloudvmcluster.oc1.iad.example0001">
+            <div class="topo-cluster-name">exa-vmc-01</div>
+            <div class="topo-cluster-state state-available">● AVAILABLE</div>
+            <div class="topo-cluster-stats">64 OCPUs &middot; 2 nodes</div>
+            <div class="topo-subnet"><span class="topo-subnet-label">Client</span><span class="topo-subnet-name">client-subnet</span><span class="topo-subnet-cidr">192.0.2.0/24</span></div>
+            <div class="topo-subnet"><span class="topo-subnet-label">Backup</span><span class="topo-subnet-name">backup-subnet</span><span class="topo-subnet-cidr">198.51.100.0/24</span></div>
+            <div class="topo-db-badge">1 home &middot; 2 DBs</div>
+          </a>
+          <a class="topo-cluster" href="#vm-ocid1.cloudvmcluster.oc1.iad.example0002">
+            <div class="topo-cluster-name">exa-vmc-02</div>
+            <div class="topo-cluster-state state-available">● AVAILABLE</div>
+            <div class="topo-cluster-stats">64 OCPUs &middot; 2 nodes</div>
+            <div class="topo-subnet"><span class="topo-subnet-label">Client</span><span class="topo-subnet-name">client-subnet</span><span class="topo-subnet-cidr">192.0.2.0/24</span></div>
+            <div class="topo-subnet"><span class="topo-subnet-label">Backup</span><span class="topo-subnet-name">backup-subnet</span><span class="topo-subnet-cidr">198.51.100.0/24</span></div>
+            <div class="topo-db-badge">1 home &middot; 2 DBs</div>
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="region-section">
+    <h2 class="region-heading">&#127758;&nbsp;us-ashburn-1</h2>
+  <div class="section" id="ocid1.cloudexadatainfrastructure.oc1.iad.example0001">
+    <h2>Exadata Cloud Infrastructure: exa-infra-01</h2>
+    <table>
+          <tr><td class="label">Compartment</td><td>example-compartment</td></tr>
+          <tr><td class="label">Shape</td><td>Exadata.X9M</td></tr>
+          <tr><td class="label">Created</td><td>2025-01-10</td></tr>
+          <tr><td class="label">Compute Nodes</td><td>2</td></tr>
+          <tr><td class="label">OCPUs</td><td>248</td></tr>
+          <tr><td class="label">Storage Nodes</td><td>3</td></tr>
+          <tr><td class="label">Storage Size</td><td>192 TB</td></tr>
+          <tr><td class="label">Storage Server Version</td><td>23.1.20.0.0.240101</td></tr>
+          <tr><td class="label">DB Server Version</td><td>v23.1.20.0.0.240101</td></tr>
+          <tr><td class="label">Customer Contacts</td><td>admin@example.com</td></tr>
+          <tr><td class="label">Availability Domain</td><td>AD-1</td></tr>
+          <tr><td class="label">Subscription</td><td>N/A</td></tr>
+          <tr><td class="label">Updates Available</td><td class="state-available">Up to date</td></tr>
+          <tr><td class="label">Next Maintenance</td><td><TS>  QUARTERLY  (ROLLING)  &rarr; DB: v23.1.25.0.0 / Storage: v23.1.25.0.0 <span class="state-other">[SCHEDULED]</span></td></tr>
+          <tr><td class="label">Last Maintenance</td><td><TS>  QUARTERLY  <span class="state-other">SUCCEEDED</span></td></tr>
+    </table>
+    <div class="warning">Sample infrastructure for tests</div>
+    <h3>Capacity Available</h3>
+    <table>
+      <tr><td class="label">Resource</td><td class="label">Total</td><td class="label">Used</td><td class="label">Available</td></tr>
+      <tr><td>ECPU</td><td>248</td><td>128</td><td class="state-available">120</td></tr>
+      <tr><td>Memory (GB)</td><td>2880</td><td>2880</td><td class="state-stopped">0</td></tr>
+      <tr><td>Local/OS (GB)</td><td>1600</td><td>800</td><td class="state-available">800</td></tr>
+      <tr><td>ASM Storage (TB)</td><td>192</td><td>80</td><td class="state-available">112</td></tr>
+    </table>
+  </div>
+  <div class="section" id="vm-ocid1.cloudvmcluster.oc1.iad.example0001">
+    <h2>Cloud VM Cluster: exa-vmc-01</h2>
+    <table>
+          <tr><td class="label">Version</td><td>23.1.20.0.0.240101</td></tr>
+          <tr><td class="label">Cluster State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">OCPUs</td><td>64</td></tr>
+          <tr><td class="label">Memory</td><td>1440 GB</td></tr>
+          <tr><td class="label">Node Count</td><td>2</td></tr>
+          <tr><td class="label">Local Storage</td><td>400 GB</td></tr>
+          <tr><td class="label">License</td><td>LICENSE_INCLUDED</td></tr>
+          <tr><td class="label">DATA DISKGROUP PCT</td><td>80%</td></tr>
+          <tr><td class="label">SCAN DNS</td><td>scan01.example.com</td></tr>
+          <tr><td class="label">SCAN IPs</td><td>203.0.113.11, 203.0.113.12</td></tr>
+          <tr><td class="label">SCAN Listener Port</td><td>1521</td></tr>
+          <tr><td class="label">SCAN TLS Port</td><td>2484</td></tr>
+          <tr><td class="label">Network Security Groups</td><td>N/A</td></tr>
+          <tr><td class="label">Cluster Name</td><td>exa-vmc-01</td></tr>
+          <tr><td class="label">Cluster Storage Size</td><td>40 TB</td></tr>
+          <tr><td class="label">Client Subnet</td><td>client-subnet (CIDR: 192.0.2.0/24)</td></tr>
+          <tr><td class="label">Backup Subnet</td><td>backup-subnet (CIDR: 198.51.100.0/24)</td></tr>
+          <tr><td class="label">GI Version</td><td>19.22.0.0.0</td></tr>
+          <tr><td class="label">Created</td><td>2025-01-15</td></tr>
+          <tr><td class="label">Availability Domain</td><td>AD-1</td></tr>
+          <tr><td class="label">Cloud Provider(s)</td><td>AZURE</td></tr>
+          <tr><td class="label">Subscription</td><td>N/A</td></tr>
+          <tr><td class="label">TDE Key Store</td><td>ORACLE_MANAGED</td></tr>
+          <tr><td class="label">Available Updates</td><td class="state-other">GI_PATCH: v19.27.0.0.0 (released 2026-01-20) [AVAILABLE]<br>OS_UPDATE: v24.1.5.0.0 (released 2026-02-10) [AVAILABLE]</td></tr>
+    </table>
+    <div class="sub-section">
+      <h3>DB Node Details</h3>
+      <div class="node-cards">
+        <div class="node-card">
+          <div class="node-card-header"><span class="node-hostname">exa-node-11</span><span class="badge badge-available">✓ AVAILABLE</span></div>
+          <div class="node-card-grid">
+            <div class="node-kv"><span class="node-k">CPUs</span><span class="node-v">32</span></div>
+            <div class="node-kv"><span class="node-k">Memory (GB)</span><span class="node-v">720</span></div>
+            <div class="node-kv"><span class="node-k">Local Storage (GB)</span><span class="node-v">200</span></div>
+            <div class="node-kv"><span class="node-k">Fault Domain</span><span class="node-v">FAULT-DOMAIN-1</span></div>
+            <div class="node-kv"><span class="node-k">Client IP</span><span class="node-v">192.0.2.11</span></div>
+            <div class="node-kv"><span class="node-k">Backup IP</span><span class="node-v">198.51.100.11</span></div>
+          </div>
+        </div>
+        <div class="node-card">
+          <div class="node-card-header"><span class="node-hostname">exa-node-12</span><span class="badge badge-available">✓ AVAILABLE</span></div>
+          <div class="node-card-grid">
+            <div class="node-kv"><span class="node-k">CPUs</span><span class="node-v">32</span></div>
+            <div class="node-kv"><span class="node-k">Memory (GB)</span><span class="node-v">720</span></div>
+            <div class="node-kv"><span class="node-k">Local Storage (GB)</span><span class="node-v">200</span></div>
+            <div class="node-kv"><span class="node-k">Fault Domain</span><span class="node-v">FAULT-DOMAIN-2</span></div>
+            <div class="node-kv"><span class="node-k">Client IP</span><span class="node-v">192.0.2.12</span></div>
+            <div class="node-kv"><span class="node-k">Backup IP</span><span class="node-v">198.51.100.12</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="sub-section">
+      <h3>Database Details</h3>
+      <details open>
+        <summary><b>DB Home:</b> dbhome1 (Version: 19.22.0.0.0)</summary>
+        <table>
+          <tr><td class="label">Database</td><td>DBONE</td></tr>
+          <tr><td class="label">DB Unique Name</td><td>DBONE_unq</td></tr>
+          <tr><td class="label">Status</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Character Set</td><td>AL32UTF8 / AL16UTF16</td></tr>
+          <tr><td class="label">Data Guard Role</td><td>PRIMARY  |  Mode: MAXIMUM_PERFORMANCE  |  Transport: ASYNC  |  Apply Lag: 0 seconds</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">Backups Enabled</td><td>True</td></tr>
+          <tr><td class="label">Full Backup Day</td><td>SUNDAY</td></tr>
+          <tr><td class="label">Backup Window</td><td>SLOT_TWO</td></tr>
+          <tr><td class="label">Full Backup Window</td><td>SLOT_THREE</td></tr>
+          <tr><td class="label">Retention (days)</td><td>30</td></tr>
+          <tr><td class="label">Backup Destination</td><td>OBJECT_STORE</td></tr>
+          <tr><td class="label">Connection Strings</td><td><div class="conn-string"><span><b>cdbDefault</b>: db01.example.com:1521/DBONE_unq.example.com</span><button class="copy-btn" data-conn="db01.example.com:1521/DBONE_unq.example.com" onclick="copyConn(this)">Copy</button></div></td></tr>
+        </table>
+        <table>
+          <tr><td class="label">PDB</td><td>DBONE_PDB1</td></tr>
+          <tr><td class="label">PDB State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+          <tr><td class="label">Restricted</td><td>False</td></tr>
+          <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">PDB Connection Strings</td><td>N/A</td></tr>
+        </table>
+        <table>
+          <tr><td class="label">PDB</td><td>DBONE_PDB2</td></tr>
+          <tr><td class="label">PDB State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+          <tr><td class="label">Restricted</td><td>False</td></tr>
+          <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">PDB Connection Strings</td><td>N/A</td></tr>
+        </table>
+        <table>
+          <tr><td class="label">Database</td><td>DBTWO</td></tr>
+          <tr><td class="label">DB Unique Name</td><td>DBTWO_unq</td></tr>
+          <tr><td class="label">Status</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Character Set</td><td>AL32UTF8 / AL16UTF16</td></tr>
+          <tr><td class="label">Data Guard Role</td><td>PRIMARY  |  Mode: MAXIMUM_PERFORMANCE  |  Transport: ASYNC  |  Apply Lag: 0 seconds</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">Backups Enabled</td><td>True</td></tr>
+          <tr><td class="label">Full Backup Day</td><td>SUNDAY</td></tr>
+          <tr><td class="label">Backup Window</td><td>SLOT_TWO</td></tr>
+          <tr><td class="label">Full Backup Window</td><td>SLOT_THREE</td></tr>
+          <tr><td class="label">Retention (days)</td><td>30</td></tr>
+          <tr><td class="label">Backup Destination</td><td>OBJECT_STORE</td></tr>
+          <tr><td class="label">Connection Strings</td><td><div class="conn-string"><span><b>cdbDefault</b>: db02.example.com:1521/DBTWO_unq.example.com</span><button class="copy-btn" data-conn="db02.example.com:1521/DBTWO_unq.example.com" onclick="copyConn(this)">Copy</button></div></td></tr>
+        </table>
+        <table>
+          <tr><td class="label">PDB</td><td>DBTWO_PDB1</td></tr>
+          <tr><td class="label">PDB State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+          <tr><td class="label">Restricted</td><td>False</td></tr>
+          <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">PDB Connection Strings</td><td>N/A</td></tr>
+        </table>
+        <table>
+          <tr><td class="label">PDB</td><td>DBTWO_PDB2</td></tr>
+          <tr><td class="label">PDB State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+          <tr><td class="label">Restricted</td><td>False</td></tr>
+          <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">PDB Connection Strings</td><td>N/A</td></tr>
+        </table>
+      </details>
+    </div>
+  </div>
+  <div class="section" id="vm-ocid1.cloudvmcluster.oc1.iad.example0002">
+    <h2>Cloud VM Cluster: exa-vmc-02</h2>
+    <table>
+          <tr><td class="label">Version</td><td>23.1.20.0.0.240101</td></tr>
+          <tr><td class="label">Cluster State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">OCPUs</td><td>64</td></tr>
+          <tr><td class="label">Memory</td><td>1440 GB</td></tr>
+          <tr><td class="label">Node Count</td><td>2</td></tr>
+          <tr><td class="label">Local Storage</td><td>400 GB</td></tr>
+          <tr><td class="label">License</td><td>LICENSE_INCLUDED</td></tr>
+          <tr><td class="label">DATA DISKGROUP PCT</td><td>80%</td></tr>
+          <tr><td class="label">SCAN DNS</td><td>scan02.example.com</td></tr>
+          <tr><td class="label">SCAN IPs</td><td>203.0.113.21, 203.0.113.22</td></tr>
+          <tr><td class="label">SCAN Listener Port</td><td>1521</td></tr>
+          <tr><td class="label">SCAN TLS Port</td><td>2484</td></tr>
+          <tr><td class="label">Network Security Groups</td><td>N/A</td></tr>
+          <tr><td class="label">Cluster Name</td><td>exa-vmc-02</td></tr>
+          <tr><td class="label">Cluster Storage Size</td><td>40 TB</td></tr>
+          <tr><td class="label">Client Subnet</td><td>client-subnet (CIDR: 192.0.2.0/24)</td></tr>
+          <tr><td class="label">Backup Subnet</td><td>backup-subnet (CIDR: 198.51.100.0/24)</td></tr>
+          <tr><td class="label">GI Version</td><td>19.22.0.0.0</td></tr>
+          <tr><td class="label">Created</td><td>2025-01-15</td></tr>
+          <tr><td class="label">Availability Domain</td><td>AD-1</td></tr>
+          <tr><td class="label">Cloud Provider(s)</td><td>OCI (native)</td></tr>
+          <tr><td class="label">Subscription</td><td>N/A</td></tr>
+          <tr><td class="label">TDE Key Store</td><td>ORACLE_MANAGED</td></tr>
+          <tr><td class="label">Available Updates</td><td class="state-available">Up to date</td></tr>
+    </table>
+    <div class="metrics-section">
+      <h3>7-Day Usage Metrics</h3>
+      <table>
+        <tr><td class="label">CPU Utilisation</td><td>avg 42.5% / peak 88.0%</td></tr>
+        <tr><td class="label">Memory Util.</td><td>avg 61.2% / peak 79.9%</td></tr>
+        <tr><td class="label">Storage Util.</td><td>avg 55.0%</td></tr>
+        <tr><td class="label">Storage Used</td><td>peak 20480.0 GB</td></tr>
+      </table>
+    </div>
+    <div class="sub-section">
+      <h3>DB Node Details</h3>
+      <div class="node-cards">
+        <div class="node-card">
+          <div class="node-card-header"><span class="node-hostname">exa-node-21</span><span class="badge badge-available">✓ AVAILABLE</span></div>
+          <div class="node-card-grid">
+            <div class="node-kv"><span class="node-k">CPUs</span><span class="node-v">32</span></div>
+            <div class="node-kv"><span class="node-k">Memory (GB)</span><span class="node-v">720</span></div>
+            <div class="node-kv"><span class="node-k">Local Storage (GB)</span><span class="node-v">200</span></div>
+            <div class="node-kv"><span class="node-k">Fault Domain</span><span class="node-v">FAULT-DOMAIN-1</span></div>
+            <div class="node-kv"><span class="node-k">Client IP</span><span class="node-v">192.0.2.21</span></div>
+            <div class="node-kv"><span class="node-k">Backup IP</span><span class="node-v">198.51.100.21</span></div>
+          </div>
+        </div>
+        <div class="node-card">
+          <div class="node-card-header"><span class="node-hostname">exa-node-22</span><span class="badge badge-available">✓ AVAILABLE</span></div>
+          <div class="node-card-grid">
+            <div class="node-kv"><span class="node-k">CPUs</span><span class="node-v">32</span></div>
+            <div class="node-kv"><span class="node-k">Memory (GB)</span><span class="node-v">720</span></div>
+            <div class="node-kv"><span class="node-k">Local Storage (GB)</span><span class="node-v">200</span></div>
+            <div class="node-kv"><span class="node-k">Fault Domain</span><span class="node-v">FAULT-DOMAIN-2</span></div>
+            <div class="node-kv"><span class="node-k">Client IP</span><span class="node-v">192.0.2.22</span></div>
+            <div class="node-kv"><span class="node-k">Backup IP</span><span class="node-v">198.51.100.22</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="sub-section">
+      <h3>Database Details</h3>
+      <details open>
+        <summary><b>DB Home:</b> dbhome2 (Version: 19.22.0.0.0)</summary>
+        <table>
+          <tr><td class="label">Database</td><td>DBTHREE</td></tr>
+          <tr><td class="label">DB Unique Name</td><td>DBTHREE_unq</td></tr>
+          <tr><td class="label">Status</td><td><span class="badge badge-stopped">✗ FAILED</span></td></tr>
+          <tr><td class="label">Character Set</td><td>AL32UTF8 / AL16UTF16</td></tr>
+          <tr><td class="label">Data Guard Role</td><td>PRIMARY  |  Mode: MAXIMUM_PERFORMANCE  |  Transport: ASYNC  |  Apply Lag: 0 seconds</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">Backups Enabled</td><td>True</td></tr>
+          <tr><td class="label">Full Backup Day</td><td>SUNDAY</td></tr>
+          <tr><td class="label">Backup Window</td><td>SLOT_TWO</td></tr>
+          <tr><td class="label">Full Backup Window</td><td>SLOT_THREE</td></tr>
+          <tr><td class="label">Retention (days)</td><td>30</td></tr>
+          <tr><td class="label">Backup Destination</td><td>OBJECT_STORE</td></tr>
+          <tr><td class="label">Connection Strings</td><td><div class="conn-string"><span><b>cdbDefault</b>: db03.example.com:1521/DBTHREE_unq.example.com</span><button class="copy-btn" data-conn="db03.example.com:1521/DBTHREE_unq.example.com" onclick="copyConn(this)">Copy</button></div></td></tr>
+        </table>
+        <table>
+          <tr><td class="label">PDB</td><td>DBTHREE_PDB1</td></tr>
+          <tr><td class="label">PDB State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+          <tr><td class="label">Restricted</td><td>False</td></tr>
+          <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">PDB Connection Strings</td><td>N/A</td></tr>
+        </table>
+        <table>
+          <tr><td class="label">PDB</td><td>DBTHREE_PDB2</td></tr>
+          <tr><td class="label">PDB State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+          <tr><td class="label">Restricted</td><td>False</td></tr>
+          <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">PDB Connection Strings</td><td>N/A</td></tr>
+        </table>
+        <table>
+          <tr><td class="label">Database</td><td>DBFOUR</td></tr>
+          <tr><td class="label">DB Unique Name</td><td>DBFOUR_unq</td></tr>
+          <tr><td class="label">Status</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Character Set</td><td>AL32UTF8 / AL16UTF16</td></tr>
+          <tr><td class="label">Data Guard Role</td><td>PRIMARY  |  Mode: MAXIMUM_PERFORMANCE  |  Transport: ASYNC  |  Apply Lag: 0 seconds</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">Backups Enabled</td><td>True</td></tr>
+          <tr><td class="label">Full Backup Day</td><td>SUNDAY</td></tr>
+          <tr><td class="label">Backup Window</td><td>SLOT_TWO</td></tr>
+          <tr><td class="label">Full Backup Window</td><td>SLOT_THREE</td></tr>
+          <tr><td class="label">Retention (days)</td><td>30</td></tr>
+          <tr><td class="label">Backup Destination</td><td>OBJECT_STORE</td></tr>
+          <tr><td class="label">Connection Strings</td><td><div class="conn-string"><span><b>cdbDefault</b>: db04.example.com:1521/DBFOUR_unq.example.com</span><button class="copy-btn" data-conn="db04.example.com:1521/DBFOUR_unq.example.com" onclick="copyConn(this)">Copy</button></div></td></tr>
+        </table>
+        <table>
+          <tr><td class="label">PDB</td><td>DBFOUR_PDB1</td></tr>
+          <tr><td class="label">PDB State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+          <tr><td class="label">Restricted</td><td>False</td></tr>
+          <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">PDB Connection Strings</td><td>N/A</td></tr>
+        </table>
+        <table>
+          <tr><td class="label">PDB</td><td>DBFOUR_PDB2</td></tr>
+          <tr><td class="label">PDB State</td><td><span class="badge badge-stopped">✗ FAILED</span></td></tr>
+          <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+          <tr><td class="label">Restricted</td><td>False</td></tr>
+          <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">PDB Connection Strings</td><td>N/A</td></tr>
+        </table>
+      </details>
+    </div>
+  </div>
+  <div class="section">
+    <h2>Exascale Database Service</h2>
+  <div class="sub-section">
+    <h3>Exascale Storage Vault: exs-vault-01</h3>
+    <table>
+          <tr><td class="label">Compartment</td><td>example-compartment</td></tr>
+          <tr><td class="label">Availability Domain</td><td>AD-1</td></tr>
+          <tr><td class="label">State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Total Storage (GB)</td><td>10240</td></tr>
+          <tr><td class="label">Free Storage (GB)</td><td>7168</td></tr>
+          <tr><td class="label">VM Cluster Count</td><td>1</td></tr>
+          <tr><td class="label">Created</td><td>2025-02-20</td></tr>
+    </table>
+    <div class="sub-section">
+      <h4>Exascale VM Cluster: exs-vmc-01</h4>
+      <table>
+          <tr><td class="label">State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">GI Version</td><td>23.4.0.0.0</td></tr>
+          <tr><td class="label">System Version</td><td>23.1.20.0.0</td></tr>
+          <tr><td class="label">OCPUs</td><td>16</td></tr>
+          <tr><td class="label">Memory (GB)</td><td>360</td></tr>
+          <tr><td class="label">Nodes</td><td>2</td></tr>
+          <tr><td class="label">Created</td><td>2025-03-01</td></tr>
+      </table>
+      <div class="sub-section">
+        <h4>Database Details</h4>
+      <details open>
+        <summary><b>DB Home:</b> exs-dbhome1 (Version: 23.4.0.0.0)</summary>
+        <table>
+          <tr><td class="label">Database</td><td>EXSDB</td></tr>
+          <tr><td class="label">DB Unique Name</td><td>EXSDB_unq</td></tr>
+          <tr><td class="label">Status</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Character Set</td><td>AL32UTF8 / AL16UTF16</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+        </table>
+      </details>
+      </div>
+    </div>
+  </div>
+  </div>
+  <div class="section">
+    <h2>Autonomous Database</h2>
+    <h3>Dedicated (AVM Cluster &#8594; Container &#8594; ADB)</h3>
+    <div class="sub-section">
+      <h4>AVM Cluster: avm-cluster-01</h4>
+      <table>
+          <tr><td class="label">State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Compartment</td><td>example-compartment</td></tr>
+          <tr><td class="label">OCPUs</td><td>32</td></tr>
+          <tr><td class="label">Available CPUs</td><td>24</td></tr>
+          <tr><td class="label">Memory (GB)</td><td>330</td></tr>
+          <tr><td class="label">Created</td><td>2025-03-10</td></tr>
+      </table>
+      <div class="sub-section">
+        <h4>Container DB: acd-01</h4>
+        <table>
+          <tr><td class="label">State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">DB Version</td><td>19.22.0.1</td></tr>
+          <tr><td class="label">Compute Model</td><td>ECPU</td></tr>
+          <tr><td class="label">Total CPUs</td><td>32</td></tr>
+          <tr><td class="label">Available CPUs</td><td>24</td></tr>
+          <tr><td class="label">Created</td><td>2025-03-15</td></tr>
+        </table>
+        <div class="sub-section">
+          <h4>Autonomous Database: adb-dedicated-01</h4>
+          <table>
+            <tr><td class="label">State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">DB Name</td><td>ADBDED01</td></tr>
+          <tr><td class="label">Workload</td><td>OLTP</td></tr>
+          <tr><td class="label">Version</td><td>19c</td></tr>
+          <tr><td class="label">Compute Model</td><td>ECPU</td></tr>
+          <tr><td class="label">ECPUs</td><td>8</td></tr>
+          <tr><td class="label">Storage (TB)</td><td>1</td></tr>
+          <tr><td class="label">Allocated Storage (TB)</td><td>0.5</td></tr>
+          <tr><td class="label">CPU Auto-Scale</td><td>False</td></tr>
+          <tr><td class="label">Storage Auto-Scale</td><td>False</td></tr>
+          <tr><td class="label">License</td><td>LICENSE_INCLUDED</td></tr>
+          <tr><td class="label">Backup Retention (days)</td><td>30</td></tr>
+          <tr><td class="label">Backup Destination</td><td>OBJECT_STORE</td></tr>
+          <tr><td class="label">Subnet</td><td>adb-subnet</td></tr>
+          <tr><td class="label">Private Endpoint</td><td>adb-ded.example.com</td></tr>
+          <tr><td class="label">Private Endpoint IP</td><td>192.0.2.50</td></tr>
+          <tr><td class="label">mTLS Required</td><td>True</td></tr>
+          <tr><td class="label">Access Control</td><td>False</td></tr>
+          <tr><td class="label">Maintenance Schedule</td><td>REGULAR</td></tr>
+          <tr><td class="label">Data Safe</td><td>REGISTERED</td></tr>
+          <tr><td class="label">Encryption</td><td>ORACLE_MANAGED</td></tr>
+          <tr><td class="label">Character Set</td><td>AL32UTF8</td></tr>
+          <tr><td class="label">Open Mode</td><td>READ_WRITE</td></tr>
+          <tr><td class="label">Availability Domain</td><td>AD-1</td></tr>
+          <tr><td class="label">Created</td><td>2025-04-01</td></tr>
+          </table>
+          <details>
+            <summary>Connection Strings</summary>
+            <div class="conn-string"><span><b>high</b>: adb-ded-high.example.com:1522/adbded01_high.example.com</span><button class="copy-btn" data-conn="adb-ded-high.example.com:1522/adbded01_high.example.com" onclick="copyConn(this)">Copy</button></div>
+          </details>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="section">
+    <h2>Base Database Service (DB Systems)</h2>
+    <div class="sub-section">
+      <h3>DB System: basedb-01</h3>
+      <table>
+          <tr><td class="label">Compartment</td><td>example-compartment</td></tr>
+          <tr><td class="label">Shape</td><td>VM.Standard.E4.Flex</td></tr>
+          <tr><td class="label">Availability Domain</td><td>AD-1</td></tr>
+          <tr><td class="label">State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">CPU Cores</td><td>4</td></tr>
+          <tr><td class="label">Memory (GB)</td><td>64</td></tr>
+          <tr><td class="label">Nodes</td><td>1</td></tr>
+          <tr><td class="label">Edition</td><td>ENTERPRISE_EDITION_EXTREME_PERFORMANCE</td></tr>
+          <tr><td class="label">License</td><td>LICENSE_INCLUDED</td></tr>
+          <tr><td class="label">Hostname</td><td>basedb01</td></tr>
+          <tr><td class="label">SCAN DNS</td><td>N/A</td></tr>
+          <tr><td class="label">Subnet</td><td>base-subnet</td></tr>
+          <tr><td class="label">Data Storage (GB)</td><td>256</td></tr>
+          <tr><td class="label">RECO Storage (GB)</td><td>256</td></tr>
+          <tr><td class="label">Total Storage (GB)</td><td>512</td></tr>
+          <tr><td class="label">Storage Performance</td><td>BALANCED</td></tr>
+          <tr><td class="label">Time Zone</td><td>UTC</td></tr>
+          <tr><td class="label">Maintenance Preference</td><td>NO_PREFERENCE</td></tr>
+          <tr><td class="label">Patching Mode</td><td>ROLLING</td></tr>
+          <tr><td class="label">Created</td><td>2025-06-01</td></tr>
+      </table>
+      <div class="metrics-section">
+        <h3>7-Day Usage Metrics</h3>
+        <table>
+          <tr><td class="label">CPU Utilisation</td><td>avg 8.0% / peak 30.5%</td></tr>
+          <tr><td class="label">Storage Util.</td><td>avg 44.0%</td></tr>
+          <tr><td class="label">Storage Used</td><td>peak 210.0 GB</td></tr>
+        </table>
+      </div>
+      <div class="sub-section">
+        <h4>DB Nodes</h4>
+        <table>
+          <tr><td class="label">Hostname</td><td class="label">State</td><td class="label">Fault Domain</td><td class="label">CPUs</td><td class="label">Memory (GB)</td><td class="label">IP</td><td class="label">Backup IP</td></tr>
+          <tr><td>basedb01.example.com</td><td><span class="badge badge-available">✓ AVAILABLE</span></td><td>FAULT-DOMAIN-1</td><td>4</td><td>64</td><td>203.0.113.60</td><td>198.51.100.60</td></tr>
+        </table>
+      </div>
+      <details>
+        <summary>Available Patches (1)</summary>
+        <table>
+          <tr><td class="label">Version</td><td class="label">Type</td><td class="label">Description</td><td class="label">Available Actions</td><td class="label">Last Action</td><td class="label">Released</td></tr>
+          <tr><td>19.27.0.0.0</td><td>DB</td><td>Jan 2026 release update</td><td>APPLY, PRECHECK</td><td>N/A</td><td>2026-01-20</td></tr>
+        </table>
+      </details>
+      <details>
+        <summary>Patch History (1)</summary>
+        <table>
+          <tr><td class="label">Description</td><td class="label">Action</td><td class="label">State</td><td class="label">Started</td><td class="label">Ended</td></tr>
+          <tr><td>Oct 2025 release update</td><td>APPLY</td><td><span class="badge badge-other">● SUCCEEDED</span></td><td><TS></td><td><TS></td></tr>
+        </table>
+      </details>
+      <div class="sub-section">
+        <h4>Database Details</h4>
+      <details open>
+        <summary><b>DB Home:</b> base-dbhome1 (Version: 19.22.0.0.0)</summary>
+        <table>
+          <tr><td class="label">Database</td><td>BASEDB</td></tr>
+          <tr><td class="label">DB Unique Name</td><td>BASEDB_unq</td></tr>
+          <tr><td class="label">Status</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+          <tr><td class="label">Character Set</td><td>AL32UTF8 / AL16UTF16</td></tr>
+          <tr><td class="label">Data Guard Role</td><td>PRIMARY  |  Mode: MAXIMUM_PERFORMANCE  |  Transport: ASYNC  |  Apply Lag: 0 seconds</td></tr>
+          <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          <tr><td class="label">Backups Enabled</td><td>True</td></tr>
+          <tr><td class="label">Backup Window</td><td>SLOT_TWO</td></tr>
+          <tr><td class="label">Retention (days)</td><td>30</td></tr>
+          <tr><td class="label">Backup Destination</td><td>OBJECT_STORE</td></tr>
+        </table>
+        <details>
+          <summary>Connection Strings</summary>
+          <div class="conn-string"><span><b>cdbDefault</b>: db06.example.com:1521/BASEDB_unq.example.com</span><button class="copy-btn" data-conn="db06.example.com:1521/BASEDB_unq.example.com" onclick="copyConn(this)">Copy</button></div>
+        </details>
+        <div class="sub-section">
+          <h4>PDB: BASEDB_PDB1</h4>
+          <table>
+            <tr><td class="label">PDB State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+            <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+            <tr><td class="label">Restricted</td><td>False</td></tr>
+            <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+            <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          </table>
+        </div>
+        <div class="sub-section">
+          <h4>PDB: BASEDB_PDB2</h4>
+          <table>
+            <tr><td class="label">PDB State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+            <tr><td class="label">Open Mode</td><td><span class="badge badge-other">● READ WRITE</span></td></tr>
+            <tr><td class="label">Restricted</td><td>False</td></tr>
+            <tr><td class="label">Node Open Modes</td><td>READ WRITE</td></tr>
+            <tr><td class="label">Encryption</td><td>Oracle-managed</td></tr>
+          </table>
+        </div>
+      </details>
+      </div>
+    </div>
+  </div>
+  </div>
+  <div class="region-section">
+    <h2 class="region-heading">&#127758;&nbsp;us-phoenix-1</h2>
+  <div class="section">
+    <h2>Autonomous Database</h2>
+    <h3>Autonomous Database Serverless (ADB-S)</h3>
+    <div class="sub-section">
+      <h4>Autonomous Database: adb-serverless-01</h4>
+      <table>
+        <tr><td class="label">State</td><td><span class="badge badge-available">✓ AVAILABLE</span></td></tr>
+      <tr><td class="label">Compartment</td><td>example-phx-compartment</td></tr>
+      <tr><td class="label">DB Name</td><td>ADBSRV01</td></tr>
+      <tr><td class="label">Workload</td><td>DW</td></tr>
+      <tr><td class="label">Version</td><td>23ai</td></tr>
+      <tr><td class="label">Compute Model</td><td>ECPU</td></tr>
+      <tr><td class="label">ECPUs</td><td>4</td></tr>
+      <tr><td class="label">Storage (TB)</td><td>2</td></tr>
+      <tr><td class="label">Allocated Storage (TB)</td><td>1</td></tr>
+      <tr><td class="label">CPU Auto-Scale</td><td>True</td></tr>
+      <tr><td class="label">Storage Auto-Scale</td><td>True</td></tr>
+      <tr><td class="label">License</td><td>LICENSE_INCLUDED</td></tr>
+      <tr><td class="label">Backup Retention (days)</td><td>60</td></tr>
+      <tr><td class="label">Backup Destination</td><td>OBJECT_STORE</td></tr>
+      <tr><td class="label">mTLS Required</td><td>True</td></tr>
+      <tr><td class="label">Access Control</td><td>True</td></tr>
+      <tr><td class="label">Maintenance Schedule</td><td>EARLY</td></tr>
+      <tr><td class="label">Data Safe</td><td>NOT_REGISTERED</td></tr>
+      <tr><td class="label">Encryption</td><td>ORACLE_MANAGED</td></tr>
+      <tr><td class="label">Character Set</td><td>AL32UTF8</td></tr>
+      <tr><td class="label">Open Mode</td><td>READ_WRITE</td></tr>
+      <tr><td class="label">Availability Domain</td><td>AD-2</td></tr>
+      <tr><td class="label">Auto Start/Stop</td><td>MONDAY 08:00–18:00</td></tr>
+      <tr><td class="label">Created</td><td>2025-05-01</td></tr>
+      </table>
+      <details>
+        <summary>Connection Strings</summary>
+        <div class="conn-string"><span><b>low</b>: adb-srv-low.example.com:1522/adbsrv01_low.example.com</span><button class="copy-btn" data-conn="adb-srv-low.example.com:1522/adbsrv01_low.example.com" onclick="copyConn(this)">Copy</button></div>
+      </details>
+      <details>
+        <summary>Tool Configuration</summary>
+        <div class="conn-string"><span><b>APEX</b>: ENABLED &mdash; <a href="https://adb-srv.example.com/ords/apex" target="_blank">Open URL</a></span><button class="copy-btn" data-conn="https://adb-srv.example.com/ords/apex" onclick="copyConn(this)">Copy URL</button></div>
+      </details>
+      <div class="metrics-section">
+        <h3>7-Day Usage Metrics</h3>
+        <table>
+          <tr><td class="label">CPU Utilisation</td><td>avg 12.5% / peak 47.0%</td></tr>
+          <tr><td class="label">Storage Util.</td><td>avg 33.3%</td></tr>
+          <tr><td class="label">Storage Used</td><td>peak 512.0 GB</td></tr>
+        </table>
+      </div>
+    </div>
+  </div>
+  </div>
+<section id="cost-summary" class="report-section">
+<h2 class="section-heading">Cost Summary</h2>
+<div class="cost-compartment">
+<h3 class="cost-compartment-name">Per-Infrastructure Cost (Exadata SKUs)</h3>
+<table class="cost-table data-table">
+<thead><tr><th>Infrastructure</th><th>VM Cluster</th><th>Category</th><th class="num">Daily (USD)</th><th class="num">30-Day (USD)</th></tr></thead>
+<tbody>
+<tr><td rowspan="4">exa-infra-01</td><td>—</td><td>Infrastructure</td><td class="num">10.00</td><td class="num">300.00</td></tr>
+<tr class="alt"><td>—</td><td>Storage</td><td class="num">2.50</td><td class="num">75.00</td></tr>
+<tr><td>exa-vmc-01</td><td>Database/OCPUs</td><td class="num">2.34</td><td class="num">70.20</td></tr>
+<tr class="total-row"><td colspan="2"><strong>TOTAL</strong></td><td class="num"><strong>14.84</strong></td><td class="num"><strong>445.20</strong></td></tr>
+</tbody></table>
+</div>
+<div class="cost-compartment">
+<h3 class="cost-compartment-name">example-compartment</h3>
+<ul class="cost-infra-list">
+  <li>exa-infra-01 (Exadata)</li>
+  <li>exs-vault-01 (Exascale)</li>
+  <li>avm-cluster-01 (ADB Dedicated)</li>
+  <li>basedb-01 (Base DB)</li>
+</ul>
+<table class="cost-table data-table">
+<thead><tr>
+  <th>SKU Part #</th><th>SKU Name</th><th>Service</th>
+  <th class="num">Daily (USD)</th>
+  <th class="num">30-Day (USD)</th>
+</tr></thead>
+<tbody>
+<tr><td>B90777</td><td>Exadata Cloud Infrastructure - ECPU</td><td>DATABASE</td><td class="num">12.34</td><td class="num">370.20</td></tr>
+<tr class="alt"><td>B90778</td><td>Exadata Storage Server</td><td>DATABASE</td><td class="num">2.50</td><td class="num">75.00</td></tr>
+<tr class="total-row"><td colspan="3"><strong>TOTAL</strong></td><td class="num"><strong>14.84</strong></td><td class="num"><strong>445.20</strong></td></tr>
+</tbody></table>
+</div>
+</section>
+  <div class="report-footer">
+    <span>Version <VER>
+    <span>Script last updated: <TS></span>
+  </div>
+</div>
+</body>
+</html>

@@ -1,0 +1,349 @@
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Oracle Database Cloud Report  —  <TS>                                                                │
+│ Tenancy: example-tenancy                                                                                             │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────── exa-infra-01 ────────────────────────────────────────────────────╮
+│   Infrastructure         exa-infra-01                                                                                │
+│   Compartment            example-compartment                                                                         │
+│   Shape                  Exadata.X9M                                                                                 │
+│   Created                2025-01-10                                                                                  │
+│   Compute                2 Nodes  |  248 OCPUs                                                                       │
+│   Storage                3 Nodes  |  192 TB  |  Server v23.1.20.0.0.240101                                           │
+│   DB Server Version      v23.1.20.0.0.240101                                                                         │
+│   Customer Contacts      admin@example.com                                                                           │
+│   Availability Domain    AD-1                                                                                        │
+│   Subscription           N/A                                                                                         │
+│   Updates Available      Up to date                                                                                  │
+│   Next Maintenance       <TS>  QUARTERLY  (ROLLING)  → DB: v23.1.25.0.0 / Storage: v23.1.25.0.0          │
+│                          [SCHEDULED]                                                                                 │
+│   Last Maintenance       <TS>  QUARTERLY  SUCCEEDED                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭────────────────────────────────────────────────────── Advisory ──────────────────────────────────────────────────────╮
+│ Sample infrastructure for tests                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│               Capacity Available                                                                                     │
+│ ┏━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━━━━━━┓                                                                      │
+│ ┃ Resource         ┃ Total ┃ Used ┃ Available ┃                                                                      │
+│ ┡━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━━━━━━┩                                                                      │
+│ │ ECPU             │   248 │  128 │       120 │                                                                      │
+│ │ Memory (GB)      │  2880 │ 2880 │         0 │                                                                      │
+│ │ Local/OS (GB)    │  1600 │  800 │       800 │                                                                      │
+│ │ ASM Storage (TB) │   192 │   80 │       112 │                                                                      │
+│ └──────────────────┴───────┴──────┴───────────┘                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────────── VM Cluster: exa-vmc-01 ───────────────────────────────────────────────╮
+│   Version                23.1.20.0.0.240101                                                                          │
+│   State                  AVAILABLE                                                                                   │
+│   OCPUs                  64                                                                                          │
+│   Memory                 1440 GB                                                                                     │
+│   Node Count             2                                                                                           │
+│   Local Storage          400 GB                                                                                      │
+│   License                LICENSE_INCLUDED                                                                            │
+│   Data Diskgroup %       80%                                                                                         │
+│   SCAN DNS               scan01.example.com                                                                          │
+│   SCAN IPs               203.0.113.11, 203.0.113.12                                                                  │
+│   SCAN Port              1521  TCPS: 2484                                                                            │
+│   NSGs                   N/A                                                                                         │
+│   Cluster Name           exa-vmc-01                                                                                  │
+│   Storage                40 TB                                                                                       │
+│   Client Subnet          client-subnet  CIDR: 192.0.2.0/24                                                           │
+│   Backup Subnet          backup-subnet  CIDR: 198.51.100.0/24                                                        │
+│   GI Version             19.22.0.0.0                                                                                 │
+│   Created                2025-01-15                                                                                  │
+│   Availability Domain    AD-1                                                                                        │
+│   Cloud Provider(s)      AZURE                                                                                       │
+│   Subscription           N/A                                                                                         │
+│   TDE Key Store          ORACLE_MANAGED                                                                              │
+│   Available Updates      GI_PATCH: v19.27.0.0.0 (released 2026-01-20) [AVAILABLE]                                    │
+│                          OS_UPDATE: v24.1.5.0.0 (released 2026-02-10) [AVAILABLE]                                    │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                   DB Node Details                                                    │
+│ ┏━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓  │
+│ ┃ Hostname    ┃ State     ┃ CPUs ┃ Memory (GB) ┃ Local Storage (GB) ┃ Fault Domain   ┃ Client IP  ┃ Backup IP     ┃  │
+│ ┡━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩  │
+│ │ exa-node-11 │ AVAILABLE │   32 │         720 │                200 │ FAULT-DOMAIN-1 │ 192.0.2.11 │ 198.51.100.11 │  │
+│ │ exa-node-12 │ AVAILABLE │   32 │         720 │                200 │ FAULT-DOMAIN-2 │ 192.0.2.12 │ 198.51.100.12 │  │
+│ └─────────────┴───────────┴──────┴─────────────┴────────────────────┴────────────────┴────────────┴───────────────┘  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Database Details                                                                                                     │
+│ └── DB Home: dbhome1  (v19.22.0.0.0)                                                                                 │
+│     ├── Database: DBONE  (DBONE_unq)  State: AVAILABLE  Charset: AL32UTF8 / AL16UTF16                                │
+│     │   ├── Data Guard                                                                                               │
+│     │   │   └── Role: PRIMARY  Mode: MAXIMUM_PERFORMANCE  Transport: ASYNC  Apply Lag: 0 seconds                     │
+│     │   ├── Encryption: Oracle-managed                                                                               │
+│     │   ├── Backup: enabled=True  full=SUNDAY                                                                        │
+│     │   │   ├── Window: SLOT_TWO  Full Window: SLOT_THREE                                                            │
+│     │   │   └── Retention: 30 days  Destination: OBJECT_STORE                                                        │
+│     │   ├── Connection Strings                                                                                       │
+│     │   │   └── cdbDefault: db01.example.com:1521/DBONE_unq.example.com                                              │
+│     │   ├── PDB: DBONE_PDB1  State: AVAILABLE  Mode: READ WRITE  Restricted: False  Encryption: Oracle-managed       │
+│     │   │   └── Node open modes: READ WRITE                                                                          │
+│     │   └── PDB: DBONE_PDB2  State: AVAILABLE  Mode: READ WRITE  Restricted: False  Encryption: Oracle-managed       │
+│     │       └── Node open modes: READ WRITE                                                                          │
+│     └── Database: DBTWO  (DBTWO_unq)  State: AVAILABLE  Charset: AL32UTF8 / AL16UTF16                                │
+│         ├── Data Guard                                                                                               │
+│         │   └── Role: PRIMARY  Mode: MAXIMUM_PERFORMANCE  Transport: ASYNC  Apply Lag: 0 seconds                     │
+│         ├── Encryption: Oracle-managed                                                                               │
+│         ├── Backup: enabled=True  full=SUNDAY                                                                        │
+│         │   ├── Window: SLOT_TWO  Full Window: SLOT_THREE                                                            │
+│         │   └── Retention: 30 days  Destination: OBJECT_STORE                                                        │
+│         ├── Connection Strings                                                                                       │
+│         │   └── cdbDefault: db02.example.com:1521/DBTWO_unq.example.com                                              │
+│         ├── PDB: DBTWO_PDB1  State: AVAILABLE  Mode: READ WRITE  Restricted: False  Encryption: Oracle-managed       │
+│         │   └── Node open modes: READ WRITE                                                                          │
+│         └── PDB: DBTWO_PDB2  State: AVAILABLE  Mode: READ WRITE  Restricted: False  Encryption: Oracle-managed       │
+│             └── Node open modes: READ WRITE                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────────── VM Cluster: exa-vmc-02 ───────────────────────────────────────────────╮
+│   Version                23.1.20.0.0.240101                                                                          │
+│   State                  AVAILABLE                                                                                   │
+│   OCPUs                  64                                                                                          │
+│   Memory                 1440 GB                                                                                     │
+│   Node Count             2                                                                                           │
+│   Local Storage          400 GB                                                                                      │
+│   License                LICENSE_INCLUDED                                                                            │
+│   Data Diskgroup %       80%                                                                                         │
+│   SCAN DNS               scan02.example.com                                                                          │
+│   SCAN IPs               203.0.113.21, 203.0.113.22                                                                  │
+│   SCAN Port              1521  TCPS: 2484                                                                            │
+│   NSGs                   N/A                                                                                         │
+│   Cluster Name           exa-vmc-02                                                                                  │
+│   Storage                40 TB                                                                                       │
+│   Client Subnet          client-subnet  CIDR: 192.0.2.0/24                                                           │
+│   Backup Subnet          backup-subnet  CIDR: 198.51.100.0/24                                                        │
+│   GI Version             19.22.0.0.0                                                                                 │
+│   Created                2025-01-15                                                                                  │
+│   Availability Domain    AD-1                                                                                        │
+│   Cloud Provider(s)      OCI (native)                                                                                │
+│   Subscription           N/A                                                                                         │
+│   TDE Key Store          ORACLE_MANAGED                                                                              │
+│   Available Updates      Up to date                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────── 7-Day Usage Metrics ─────────────────────────────────────────────────╮
+│   CPU Utilisation    avg: 42.5%  peak: 88.0%                                                                         │
+│   Memory Util.       avg: 61.2%  peak: 79.9%                                                                         │
+│   Storage Util.      avg: 55.0%                                                                                      │
+│   Storage Used       peak: 20480.0 GB                                                                                │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                   DB Node Details                                                    │
+│ ┏━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┓  │
+│ ┃ Hostname    ┃ State     ┃ CPUs ┃ Memory (GB) ┃ Local Storage (GB) ┃ Fault Domain   ┃ Client IP  ┃ Backup IP     ┃  │
+│ ┡━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━━┩  │
+│ │ exa-node-21 │ AVAILABLE │   32 │         720 │                200 │ FAULT-DOMAIN-1 │ 192.0.2.21 │ 198.51.100.21 │  │
+│ │ exa-node-22 │ AVAILABLE │   32 │         720 │                200 │ FAULT-DOMAIN-2 │ 192.0.2.22 │ 198.51.100.22 │  │
+│ └─────────────┴───────────┴──────┴─────────────┴────────────────────┴────────────────┴────────────┴───────────────┘  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Database Details                                                                                                     │
+│ └── DB Home: dbhome2  (v19.22.0.0.0)                                                                                 │
+│     ├── Database: DBTHREE  (DBTHREE_unq)  State: FAILED  Charset: AL32UTF8 / AL16UTF16                               │
+│     │   ├── Data Guard                                                                                               │
+│     │   │   └── Role: PRIMARY  Mode: MAXIMUM_PERFORMANCE  Transport: ASYNC  Apply Lag: 0 seconds                     │
+│     │   ├── Encryption: Oracle-managed                                                                               │
+│     │   ├── Backup: enabled=True  full=SUNDAY                                                                        │
+│     │   │   ├── Window: SLOT_TWO  Full Window: SLOT_THREE                                                            │
+│     │   │   └── Retention: 30 days  Destination: OBJECT_STORE                                                        │
+│     │   ├── Connection Strings                                                                                       │
+│     │   │   └── cdbDefault: db03.example.com:1521/DBTHREE_unq.example.com                                            │
+│     │   ├── PDB: DBTHREE_PDB1  State: AVAILABLE  Mode: READ WRITE  Restricted: False  Encryption: Oracle-managed     │
+│     │   │   └── Node open modes: READ WRITE                                                                          │
+│     │   └── PDB: DBTHREE_PDB2  State: AVAILABLE  Mode: READ WRITE  Restricted: False  Encryption: Oracle-managed     │
+│     │       └── Node open modes: READ WRITE                                                                          │
+│     └── Database: DBFOUR  (DBFOUR_unq)  State: AVAILABLE  Charset: AL32UTF8 / AL16UTF16                              │
+│         ├── Data Guard                                                                                               │
+│         │   └── Role: PRIMARY  Mode: MAXIMUM_PERFORMANCE  Transport: ASYNC  Apply Lag: 0 seconds                     │
+│         ├── Encryption: Oracle-managed                                                                               │
+│         ├── Backup: enabled=True  full=SUNDAY                                                                        │
+│         │   ├── Window: SLOT_TWO  Full Window: SLOT_THREE                                                            │
+│         │   └── Retention: 30 days  Destination: OBJECT_STORE                                                        │
+│         ├── Connection Strings                                                                                       │
+│         │   └── cdbDefault: db04.example.com:1521/DBFOUR_unq.example.com                                             │
+│         ├── PDB: DBFOUR_PDB1  State: AVAILABLE  Mode: READ WRITE  Restricted: False  Encryption: Oracle-managed      │
+│         │   └── Node open modes: READ WRITE                                                                          │
+│         └── PDB: DBFOUR_PDB2  State: FAILED  Mode: READ WRITE  Restricted: False  Encryption: Oracle-managed         │
+│             └── Node open modes: READ WRITE                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────── Exascale Vault: exs-vault-01 ────────────────────────────────────────────╮
+│   Compartment            ocid1.compartment.oc1.iad.example0001                                                       │
+│   Availability Domain    AD-1                                                                                        │
+│   State                  AVAILABLE                                                                                   │
+│   Total Storage (GB)     10240                                                                                       │
+│   Free Storage (GB)      7168                                                                                        │
+│   VM Clusters            1                                                                                           │
+│   Created                2025-02-20                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭────────────────────────────────────────── Exascale VM Cluster: exs-vmc-01 ───────────────────────────────────────────╮
+│   State             AVAILABLE                                                                                        │
+│   GI Version        23.4.0.0.0                                                                                       │
+│   System Version    23.1.20.0.0                                                                                      │
+│   OCPUs             16                                                                                               │
+│   Memory (GB)       360                                                                                              │
+│   Nodes             2                                                                                                │
+│   Created           2025-03-01                                                                                       │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Database Details                                                                                                     │
+│ └── DB Home: exs-dbhome1  (v23.4.0.0.0)                                                                              │
+│     └── Database: EXSDB  State: AVAILABLE                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────── AVM Cluster: avm-cluster-01 ─────────────────────────────────────────────╮
+│   State             AVAILABLE                                                                                        │
+│   Compartment       example-compartment                                                                              │
+│   OCPUs             32                                                                                               │
+│   Available CPUs    24                                                                                               │
+│   Memory (GB)       330                                                                                              │
+│   Created           2025-03-10                                                                                       │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────── Container DB: acd-01 ────────────────────────────────────────────────╮
+│   State             AVAILABLE                                                                                        │
+│   DB Version        19.22.0.1                                                                                        │
+│   Compute Model     ECPU                                                                                             │
+│   Total CPUs        32                                                                                               │
+│   Available CPUs    24                                                                                               │
+│   Created           2025-03-15                                                                                       │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────────── ADB: adb-dedicated-01 ────────────────────────────────────────────────╮
+│   State                      AVAILABLE                                                                               │
+│   Compartment                example-compartment                                                                     │
+│   DB Name                    ADBDED01                                                                                │
+│   Workload                   OLTP                                                                                    │
+│   Version                    19c                                                                                     │
+│   Compute Model              ECPU                                                                                    │
+│   ECPUs                      8                                                                                       │
+│   Storage (TB)               1                                                                                       │
+│   Allocated Storage (TB)     0.5                                                                                     │
+│   CPU Auto-Scale             False                                                                                   │
+│   Storage Auto-Scale         False                                                                                   │
+│   License                    LICENSE_INCLUDED                                                                        │
+│   Backup Retention (days)    30                                                                                      │
+│   Backup Destination         OBJECT_STORE                                                                            │
+│   Subnet                     adb-subnet                                                                              │
+│   Private Endpoint           adb-ded.example.com                                                                     │
+│   Private Endpoint IP        192.0.2.50                                                                              │
+│   mTLS Required              True                                                                                    │
+│   Access Control             False                                                                                   │
+│   Maintenance Schedule       REGULAR                                                                                 │
+│   Data Safe                  REGISTERED                                                                              │
+│   Encryption                 ORACLE_MANAGED                                                                          │
+│   Character Set              AL32UTF8                                                                                │
+│   Open Mode                  READ_WRITE                                                                              │
+│   Availability Domain        AD-1                                                                                    │
+│   Created                    2025-04-01                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭────────────────────────────────────────────── ADB-S: adb-serverless-01 ──────────────────────────────────────────────╮
+│   State                      AVAILABLE                                                                               │
+│   Compartment                example-phx-compartment                                                                 │
+│   DB Name                    ADBSRV01                                                                                │
+│   Workload                   DW                                                                                      │
+│   Version                    23ai                                                                                    │
+│   Compute Model              ECPU                                                                                    │
+│   ECPUs                      4                                                                                       │
+│   Storage (TB)               2                                                                                       │
+│   Allocated Storage (TB)     1                                                                                       │
+│   CPU Auto-Scale             True                                                                                    │
+│   Storage Auto-Scale         True                                                                                    │
+│   License                    LICENSE_INCLUDED                                                                        │
+│   Backup Retention (days)    60                                                                                      │
+│   Backup Destination         OBJECT_STORE                                                                            │
+│   mTLS Required              True                                                                                    │
+│   Access Control             True                                                                                    │
+│   Maintenance Schedule       EARLY                                                                                   │
+│   Data Safe                  NOT_REGISTERED                                                                          │
+│   Encryption                 ORACLE_MANAGED                                                                          │
+│   Character Set              AL32UTF8                                                                                │
+│   Open Mode                  READ_WRITE                                                                              │
+│   Availability Domain        AD-2                                                                                    │
+│   Auto Start/Stop            MONDAY 08:00–18:00                                                                      │
+│   Tool Configuration         APEX: ENABLED                                                                           │
+│   Created                    2025-05-01                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────── 7-Day Usage Metrics ─────────────────────────────────────────────────╮
+│   CPU Utilisation    avg: 12.5%  peak: 47.0%                                                                         │
+│   Storage Util.      avg: 33.3%                                                                                      │
+│   Storage Used       peak: 512.0 GB                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────── DB System: basedb-01 ────────────────────────────────────────────────╮
+│   Compartment               ocid1.compartment.oc1.iad.example0001                                                    │
+│   Shape                     VM.Standard.E4.Flex                                                                      │
+│   Availability Domain       AD-1                                                                                     │
+│   State                     AVAILABLE                                                                                │
+│   CPU Cores                 4                                                                                        │
+│   Memory (GB)               64                                                                                       │
+│   Nodes                     1                                                                                        │
+│   Edition                   ENTERPRISE_EDITION_EXTREME_PERFORMANCE                                                   │
+│   License                   LICENSE_INCLUDED                                                                         │
+│   Hostname                  basedb01                                                                                 │
+│   SCAN DNS                  N/A                                                                                      │
+│   Subnet                    base-subnet                                                                              │
+│   Data Storage (GB)         256                                                                                      │
+│   RECO Storage (GB)         256                                                                                      │
+│   Total Storage (GB)        512                                                                                      │
+│   Storage Performance       BALANCED                                                                                 │
+│   Time Zone                 UTC                                                                                      │
+│   Maintenance Preference    NO_PREFERENCE                                                                            │
+│   Patching Mode             ROLLING                                                                                  │
+│   Created                   2025-06-01                                                                               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────── 7-Day Usage Metrics ─────────────────────────────────────────────────╮
+│   CPU Utilisation    avg: 8.0%  peak: 30.5%                                                                          │
+│   Storage Util.      avg: 44.0%                                                                                      │
+│   Storage Used       peak: 210.0 GB                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                                               DB Nodes                                               
+                                                                                                      
+  Hostname               State       Fault Domain     CPUs   Mem (GB)   IP             Backup IP      
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 
+  basedb01.example.com   AVAILABLE   FAULT-DOMAIN-1      4         64   203.0.113.60   198.51.100.60  
+                                                                                                      
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Database Details                                                                                                     │
+│ └── DB Home: base-dbhome1  (v19.22.0.0.0)                                                                            │
+│     └── Database: BASEDB  (BASEDB_unq)  State: AVAILABLE  Charset: AL32UTF8 / AL16UTF16                              │
+│         ├── Encryption: Oracle-managed                                                                               │
+│         └── Backup: enabled=True  Window: SLOT_TWO  Retention: 30 days                                               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                                Available Patches                                
+                                                                                 
+  Version       Type   Description               Available Actions   Released    
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 
+  19.27.0.0.0   DB     Jan 2026 release update   APPLY, PRECHECK     2026-01-20  
+                                                                                 
+                                                     Patch History                                                      
+                                                                                                                        
+  Patch ID                          Description               Action   State       Started            Ended             
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 
+  ocid1.dbpatch.oc1.iad.example0…   Oct 2025 release update   APPLY    SUCCEEDED   <TS>   <TS>  
+                                                                                                                        
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Cost Summary  —  OCI Usage API                                                                                       │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+Per-Infrastructure Cost (Exadata SKUs)
+                                                                                                        
+  Infrastructure             VM Cluster             Category              Daily (USD)     30-Day (USD)  
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 
+  exa-infra-01               —                      Infrastructure              10.00           300.00  
+                             —                      Storage                      2.50            75.00  
+                             exa-vmc-01             Database/OCPUs               2.34            70.20  
+                                                    TOTAL                       14.84           445.20  
+                                                                                                        
+
+Compartment: example-compartment
+  Infrastructures in this compartment:
+    • exa-infra-01 (Exadata)
+    • exs-vault-01 (Exascale)
+    • avm-cluster-01 (ADB Dedicated)
+    • basedb-01 (Base DB)
+                                                                                                           
+  SKU Part #       SKU Name                              Service             Daily (USD)     30-Day (USD)  
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 
+  B90777           Exadata Cloud Infrastructure - ECPU   DATABASE                  12.34           370.20  
+  B90778           Exadata Storage Server                DATABASE                   2.50            75.00  
+                                                                                                           
+  TOTAL                                                                            14.84           445.20  
+                                                                                                           
