@@ -179,9 +179,118 @@ def test_tenancy_name_lookup_failure_is_recorded(dbx, monkeypatch, tmp_path):
     result = run_main(monkeypatch, tmp_path, args=JSON_ARGS, identity=ident, db=one_infra_db())
     assert result.exit_code == 3, result.stderr
     [issue] = report(tmp_path)["scan_issues"]
-    assert issue["operation"] == "get_tenancy"
+    assert (issue["service"], issue["operation"]) == ("discovery", "get_tenancy")
 
 
 def test_usage_error_still_exits_2(dbx):
     result = CliRunner().invoke(dbx.main, ["--format", "foo"])
     assert result.exit_code == 2
+
+
+# -- Final review fixes ----------------------------------------------------------
+
+DENIABLE = ("list_cloud_exadata_infrastructures", "list_exascale_db_storage_vaults",
+            "list_cloud_autonomous_vm_clusters", "list_autonomous_databases", "list_db_systems")
+
+
+def denied_tenancy(n):
+    """An identity client listing n compartments, and a db client denied in all of them."""
+    from fakes import service_error
+    comps = [f"ocid1.compartment.oc1.iad.example{i:04d}" for i in range(1, n + 1)]
+    ident = FakeClient(**IDENTITY, list_compartments=lambda *a, **kw: ok([
+        SimpleNamespace(id=c, name=f"comp{i}") for i, c in enumerate(comps, 1)]))
+    denied = {c: service_error(403) for c in comps + [FAKE_TENANCY]}
+    db = FakeClient(**{op: dict(denied) for op in DENIABLE})
+    return ident, db
+
+
+def test_per_compartment_denials_do_not_warn(dbx, monkeypatch, tmp_path, caplog):
+    import logging
+    ident, db = denied_tenancy(20)
+    result = run_main(monkeypatch, tmp_path, args=JSON_ARGS, identity=ident, db=db)
+    assert result.exit_code == 4, result.stderr
+    warnings = [r.getMessage() for r in caplog.records
+                if r.name == "ora-dbxchecker" and r.levelno >= logging.WARNING]
+    assert warnings == []
+    assert "WARNING:" not in result.stderr
+
+
+def test_csv_run_prints_summary_and_csv_pointer(dbx, monkeypatch, tmp_path):
+    from fakes import service_error
+    ident = FakeClient(**IDENTITY, list_compartments=lambda *a, **kw: ok([
+        SimpleNamespace(id="c-denied", name="denied")]))
+    infra = Model(id=INFRA_ID, display_name="infra1", lifecycle_state="AVAILABLE",
+                  compartment_id=FAKE_TENANCY)
+    db = FakeClient(
+        list_cloud_exadata_infrastructures={FAKE_TENANCY: ok([infra]),
+                                            "c-denied": service_error(403)},
+        get_cloud_exadata_infrastructure=lambda *a, **kw: ok(infra))
+    result = run_main(monkeypatch, tmp_path, identity=ident, db=db,
+                      args=["--tenancy", "--type", "exadata", "--format", "csv",
+                            "--output", "out.csv"])
+    assert result.exit_code == 3, result.stderr
+    assert "  exadata list_cloud_exadata_infrastructures 403 x1" in result.stderr
+    assert ("Scan incomplete: 1 issue(s). CSV output does not include scan issues yet; "
+            "use --format json or xlsx for the full list.") in result.stderr
+    assert "See the Scan issues section" not in result.stderr
+
+
+def test_html_run_points_at_section(dbx, monkeypatch, tmp_path):
+    from fakes import service_error
+    db = FakeClient(list_cloud_exadata_infrastructures={FAKE_TENANCY: service_error(403)})
+    result = run_main(monkeypatch, tmp_path, identity=FakeClient(**IDENTITY), db=db,
+                      args=["--tenancy", "--type", "exadata", "--format", "html",
+                            "--output", "out.html"])
+    assert result.exit_code == 4, result.stderr
+    assert (tmp_path / "out.html").exists()
+    assert "  exadata list_cloud_exadata_infrastructures 403 x1" in result.stderr
+    assert "Scan incomplete: 1 issue(s). See the Scan issues section in out.html." in result.stderr
+
+
+def test_summary_is_capped_at_ten_groups(dbx, monkeypatch, tmp_path):
+    import ora_dbxchecker as real
+
+    def build(profile, auth, *, issues):
+        from fakes import service_error
+        for i in range(12):
+            issues.record(service_error(403), service="discovery", operation=f"op{i:02d}",
+                          region="global", scope="tenancy")
+        return ({"tenancy": FAKE_TENANCY, "region": FAKE_REGION}, None, one_infra_db(),
+                FakeClient(), FakeClient(**IDENTITY), FakeClient(), FakeClient(), FakeClient(),
+                FakeClient(), None)
+
+    monkeypatch.setattr(real, "build_oci_clients", build)
+    result = run_main_with_patched_clients(real, monkeypatch, tmp_path, JSON_ARGS)
+    assert result.exit_code == 3, result.stderr
+    rows = [ln for ln in result.stderr.splitlines() if ln.startswith("  discovery op")]
+    assert len(rows) == 10
+    assert "  … and 2 more" in result.stderr
+
+
+def vm_cluster_denied_db():
+    from fakes import service_error
+    return one_infra_db(list_cloud_vm_clusters={FAKE_TENANCY: service_error(403)})
+
+
+def _assert_infra_kept_without_clusters(result, tmp_path):
+    assert result.exit_code == 3, result.stderr
+    data = report(tmp_path)
+    [infra] = data["data"]
+    assert infra["infra_id"] == INFRA_ID
+    assert infra["vm_clusters"] == []
+    [issue] = data["scan_issues"]
+    assert (issue["service"], issue["operation"], issue["scope"], issue["status"]) == (
+        "exadata", "list_cloud_vm_clusters", INFRA_ID, "403")
+
+
+def test_denied_vm_cluster_list_keeps_infra(dbx, monkeypatch, tmp_path):
+    result = run_main(monkeypatch, tmp_path, args=JSON_ARGS,
+                      identity=FakeClient(**IDENTITY), db=vm_cluster_denied_db())
+    _assert_infra_kept_without_clusters(result, tmp_path)
+
+
+def test_denied_vm_cluster_list_keeps_infra_with_ocid(dbx, monkeypatch, tmp_path):
+    result = run_main(monkeypatch, tmp_path, identity=FakeClient(**IDENTITY),
+                      db=vm_cluster_denied_db(),
+                      args=["--ocid", INFRA_ID, "--format", "json", "--output", "out.json"])
+    _assert_infra_kept_without_clusters(result, tmp_path)

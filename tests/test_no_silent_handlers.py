@@ -21,7 +21,8 @@ SCOPE = {
     "_adb_from_oci", "collect_adb", "collect_base_db", "main",
 }
 
-CAUGHT = {"ServiceError", "OCI_CALL_ERRORS", "Exception", "BaseException"}
+CAUGHT = {"ServiceError", "RequestException", "ConnectTimeout", "ClientError",
+          "OCI_CALL_ERRORS", "Exception", "BaseException"}
 MARKER = re.compile(r"#\s*scan-issue: ignore \(.+\)")
 
 
@@ -124,6 +125,9 @@ def f():
     try: x()
     except Exception:
         sys.exit(1)
+    try: x()
+    except oci.exceptions.RequestException:
+        pass
 def main():
     try: x()
     except Exception:
@@ -131,4 +135,5 @@ def main():
 '''
     offenders, found = find_offenders(src, {"f", "main"})
     assert found == {"f", "main"}
-    assert [o.split(" in ")[1] for o in offenders] == ["f.inner", "f"]
+    assert [o.split(" in ")[1] for o in offenders] == ["f.inner", "f", "f"]
+    assert int(offenders[-1].split(":")[1].split()[0]) == 24  # the RequestException case

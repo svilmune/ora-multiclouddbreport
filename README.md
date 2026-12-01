@@ -99,7 +99,16 @@ python ora-dbxchecker.py [OPTIONS]
 | 3 | Partial: issues and at least one resource |
 | 4 | Nothing readable: issues and zero resources |
 
-Every report ends with a **Scan issues** section listing the OCI calls that failed (denied, missing or timed-out), or "Scan complete: no access or API errors." when none did.
+The report lists the OCI calls that failed (denied, missing or timed-out), or says "Scan complete: no access or API errors." when none did:
+
+- text, HTML and PDF: a **Scan issues** section, shown first;
+- JSON: the `scan_complete` and `scan_issues` keys;
+- XLSX: a `Scan Issues` sheet;
+- CSV: not yet; it gets the list in a later release. Use `--format json` or `xlsx` for the full list.
+
+When issues exist, a grouped summary (at most 10 rows) is also printed to stderr.
+
+On exit 4 the requested report is still written, holding the scan issues and an empty inventory. A scan that finds no resources and has no issues exits 0 without writing a report ("No database resources found.").
 
 ### Options
 

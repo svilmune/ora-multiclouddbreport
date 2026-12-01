@@ -272,3 +272,47 @@ def test_costs_denied_returns_empty_and_records(dbx):
         issue = _only_issue(issues)
         assert (issue.service, issue.operation, issue.status, issue.region, issue.scope) == (
             "costs", "request_summarized_usages", "403", "global", "tenancy")
+
+
+def test_db_nodes_fallback_with_no_nodes_records_list_error(dbx):
+    issues = dbx.ScanIssueLog()
+    db = FakeClient(
+        list_db_nodes=raises(service_error(403)),
+        get_db_server={"srv1": ok(Model(db_node_ids=[]))},
+    )
+    nodes = collector(dbx, issues, db=db)._collect_db_nodes(VM_ID, INFRA_ID, ["srv1"], COMP_ID)
+    assert nodes == []
+    [issue] = issues.items()
+    assert (issue.operation, issue.status, issue.scope) == ("list_db_nodes", "403", VM_ID)
+
+
+def test_denied_vm_cluster_list_on_legacy_shape_recorded_once(dbx):
+    issues = dbx.ScanIssueLog()
+    db = FakeClient(
+        get_cloud_exadata_infrastructure=lambda *a, **kw: ok(
+            Model(id=INFRA_ID, shape="Exadata.Quarter2.92")),
+        list_cloud_vm_clusters=raises(service_error(403)))
+    infra = collector(dbx, issues, db=db, comp_name_map={COMP_ID: "comp"}).collect_infrastructure(
+        INFRA_ID, COMP_ID, region=REGION)
+    assert infra.vm_clusters == []
+    assert infra.notes == ""  # no "OCI may not expose…" note for a denial
+    issue = _only_issue(issues)
+    assert (issue.operation, issue.status, issue.scope) == ("list_cloud_vm_clusters", "403", INFRA_ID)
+
+
+def test_legacy_shape_retry_without_filter_still_finds_clusters(dbx):
+    issues = dbx.ScanIssueLog()
+    vm = Model(id=VM_ID, display_name="vm1", lifecycle_state="AVAILABLE",
+               cloud_exadata_infrastructure_id=INFRA_ID)
+
+    def list_vms(**kw):
+        return ok([] if "cloud_exadata_infrastructure_id" in kw else [vm])
+
+    db = FakeClient(
+        get_cloud_exadata_infrastructure=lambda *a, **kw: ok(
+            Model(id=INFRA_ID, shape="Exadata.Quarter2.92")),
+        list_cloud_vm_clusters=list_vms)
+    infra = collector(dbx, issues, db=db, skip_db_info=True,
+                      comp_name_map={COMP_ID: "comp"}).collect_infrastructure(
+        INFRA_ID, COMP_ID, region=REGION)
+    assert [c.vm_cluster_id for c in infra.vm_clusters] == [VM_ID]
