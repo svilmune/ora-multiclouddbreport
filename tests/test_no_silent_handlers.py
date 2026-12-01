@@ -18,7 +18,7 @@ SCOPE = {
     "ExadataCollector", "_collect_pdbs_for", "_collect_databases_for",
     "_collect_db_homes_for", "_collect_all",
     "collect_metrics", "collect_costs", "collect_resource_costs", "collect_exascale",
-    "_adb_from_oci", "collect_adb", "collect_base_db",
+    "_adb_from_oci", "collect_adb", "collect_base_db", "main",
 }
 
 CAUGHT = {"ServiceError", "OCI_CALL_ERRORS", "Exception", "BaseException"}

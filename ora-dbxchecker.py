@@ -6627,8 +6627,9 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
     if tenancy_id:
         try:
             tenancy_name = id_client.get_tenancy(tenancy_id).data.name or ""
-        except Exception:
-            pass
+        except OCI_CALL_ERRORS as e:
+            issues.record(e, service="identity", operation="get_tenancy",
+                          region="global", scope="tenancy")
 
     # Discover which regions to scan (subscriptions were fetched, or recorded as failed, by build_oci_clients)
     if region_subscriptions is not None:
@@ -6659,9 +6660,10 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             infra = collector.collect_infrastructure(ocid, comp_id,
                                                      region=oci_config.get("region", "N/A"))
             infras.append(infra)
-        except oci.exceptions.ServiceError as e:
-            err_console.print(f"[bold red]Error:[/bold red] {e.message}")
-            sys.exit(1)
+        except OCI_CALL_ERRORS as e:
+            err_console.print(f"[bold red]Error:[/bold red] {_issue_message(e)}")
+            issues.record(e, service="exadata", operation="get_cloud_exadata_infrastructure",
+                          region=oci_config.get("region", "N/A"), scope=ocid)
     else:
         # Compartments are global; discover once using home-region identity client
         if compartment and not compartment.startswith("ocid1."):
@@ -6678,8 +6680,8 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                         access_level="ACCESSIBLE",
                         lifecycle_state="ACTIVE",
                     ).data
-                except oci.exceptions.ServiceError as e:
-                    err_console.print(f"[bold red]Error resolving compartment name:[/bold red] {e.message}")
+                except OCI_CALL_ERRORS as e:
+                    err_console.print(f"[bold red]Error resolving compartment name:[/bold red] {_issue_message(e)}")
                     sys.exit(1)
             matches = [c for c in all_comps if c.name.lower() == compartment.lower()]
             if len(matches) == 0:
@@ -6749,9 +6751,13 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                                     mon_client=r_mon, include_metrics=include_metrics,
                                     hide_terminated=hide_terminated, issues=issues))
 
-    if not any([infras, exascale_vaults, avm_clusters, adb_serverless, base_systems]):
+    total = (len(infras) + len(exascale_vaults) + len(avm_clusters) +
+             len(adb_serverless) + len(base_systems))
+    if total == 0:
         err_console.print("[yellow]No database resources found.[/yellow]")
-        sys.exit(0)
+        if len(issues) == 0:
+            sys.exit(0)
+        # Issues exist: fall through so the report carries the Scan issues section (exit 4).
 
     # Auto-generate output filename for file-based formats when --output is not given
     fmt_extensions = {"html": ".html", "csv": ".csv", "json": ".json", "xlsx": ".xlsx", "pdf": ".pdf"}
@@ -6802,8 +6808,6 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                 cost_map = {}
                 resource_cost_map = {}
 
-    total = (len(infras) + len(exascale_vaults) + len(avm_clusters) +
-             len(adb_serverless) + len(base_systems))
     err_console.print(f"Collected [bold]{total}[/bold] resource(s). Rendering {fmt} output…")
 
     # Render
@@ -6811,29 +6815,36 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         out_console = Console(theme=THEME) if not output_file else None
         render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                     output_file, out_console or Console(theme=THEME), tenancy_name=tenancy_name,
-                    cost_map=cost_map, resource_cost_map=resource_cost_map)
+                    cost_map=cost_map, resource_cost_map=resource_cost_map, issues=issues)
     elif fmt == "html":
         render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                     tenancy_name=tenancy_name, theme=html_theme, cost_map=cost_map,
-                    resource_cost_map=resource_cost_map)
+                    resource_cost_map=resource_cost_map, issues=issues)
     elif fmt == "csv":
         render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                    tenancy_name=tenancy_name)
     elif fmt == "json":
         render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name)
+                    tenancy_name=tenancy_name, issues=issues)
     elif fmt == "xlsx":
         render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name, cost_map=cost_map, resource_cost_map=resource_cost_map)
+                    tenancy_name=tenancy_name, cost_map=cost_map, resource_cost_map=resource_cost_map,
+                    issues=issues)
     elif fmt == "pdf":
         render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                   tenancy_name=tenancy_name)
+                   tenancy_name=tenancy_name, issues=issues)
 
     if output_file:
         abs_path = os.path.abspath(output_file)
         err_console.print(f"[green]Report written to:[/green] {abs_path}")
     else:
         err_console.print("[green]Done.[/green]")
+
+    if len(issues) > 0:
+        err_console.print(
+            f"[yellow]Scan incomplete: {len(issues)} issue(s). "
+            f"See the Scan issues section in {output_file or 'the output above'}.[/yellow]")
+    sys.exit(exit_code_for(issues, total))
 
 
 def _collect_all(collector: ExadataCollector, infra_refs: list[tuple[str, str]],

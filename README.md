@@ -89,6 +89,18 @@ python ora-dbxchecker.py [OPTIONS]
 | Compartment subtree | `--compartment OCID\|NAME` | Scan all resources under a compartment (OCID or name) |
 | Tenancy-wide | `--tenancy` | Scan entire tenancy across all subscribed regions (default when no other scope is given) |
 
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Complete |
+| 1 | Error |
+| 2 | click usage error |
+| 3 | Partial: issues and at least one resource |
+| 4 | Nothing readable: issues and zero resources |
+
+Every report ends with a **Scan issues** section listing the OCI calls that failed (denied, missing or timed-out), or "Scan complete: no access or API errors." when none did.
+
 ### Options
 
 | Option | Description |
