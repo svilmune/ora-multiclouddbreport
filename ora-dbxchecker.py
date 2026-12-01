@@ -6684,14 +6684,19 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             issues.record(e, service="exadata", operation="get_cloud_exadata_infrastructure",
                           region=oci_config.get("region", "N/A"), scope=ocid)
         else:  # collect_infrastructure records its own failed calls
+            ocid_region = oci_config.get("region", "N/A")
             collector = ExadataCollector(db_client, net_client, id_client,
                                          dns_client=dns_client, tmc_client=tmc_client,
                                          mon_client=mon_client, skip_db_info=nodbinfo,
                                          include_metrics=include_metrics,
                                          hide_terminated=not show_terminated,
-                                         issues=issues, region=oci_config.get("region", "N/A"))
-            infras.append(collector.collect_infrastructure(
-                ocid, comp_id, region=oci_config.get("region", "N/A")))
+                                         issues=issues, region=ocid_region)
+            try:
+                infras.append(collector.collect_infrastructure(ocid, comp_id, region=ocid_region))
+            except OCI_CALL_ERRORS as e:  # its unguarded re-fetch; same label as _collect_all
+                log.debug("Failed to collect infra %s: %s", ocid, _issue_message(e))
+                issues.record(e, service="exadata", operation="collect_infrastructure",
+                              region=ocid_region, scope=ocid)
     else:
         # Compartments are global; discover once using home-region identity client
         if compartment and not compartment.startswith("ocid1."):

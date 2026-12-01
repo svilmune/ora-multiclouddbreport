@@ -294,3 +294,27 @@ def test_denied_vm_cluster_list_keeps_infra_with_ocid(dbx, monkeypatch, tmp_path
                       db=vm_cluster_denied_db(),
                       args=["--ocid", INFRA_ID, "--format", "json", "--output", "out.json"])
     _assert_infra_kept_without_clusters(result, tmp_path)
+
+
+def test_ocid_collection_failure_is_recorded_not_raised(dbx, monkeypatch, tmp_path):
+    from fakes import read_timeout
+    infra = Model(id=INFRA_ID, display_name="infra1", lifecycle_state="AVAILABLE",
+                  compartment_id=FAKE_TENANCY)
+    calls = []
+
+    def get_infra(*a, **kw):
+        calls.append(a)
+        if len(calls) > 1:  # the collector's own fetch
+            raise read_timeout()
+        return ok(infra)
+
+    result = run_main(monkeypatch, tmp_path, identity=FakeClient(**IDENTITY),
+                      db=FakeClient(get_cloud_exadata_infrastructure=get_infra),
+                      args=["--ocid", INFRA_ID, "--format", "json", "--output", "out.json"])
+    assert result.exit_code == 4, result.stderr
+    data = report(tmp_path)
+    assert data["data"] == []
+    [issue] = data["scan_issues"]
+    assert (issue["service"], issue["operation"], issue["scope"], issue["status"],
+            issue["region"]) == ("exadata", "collect_infrastructure", INFRA_ID, "timeout",
+                                 FAKE_REGION)
