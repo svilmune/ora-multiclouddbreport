@@ -1,0 +1,391 @@
+{
+  "tenancy": "example-tenancy",
+  "generated": "<TS>",
+  "data": [
+    {
+      "name": "exa-infra-01",
+      "region": "us-ashburn-1",
+      "infra_id": "ocid1.cloudexadatainfrastructure.oc1.iad.example0001",
+      "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+      "compartment_name": "example-compartment",
+      "shape": "Exadata.X9M",
+      "compute_count": "2",
+      "max_cpu_count": "248",
+      "storage_count": "3",
+      "storage_size_tb": "192",
+      "storage_server_version": "23.1.20.0.0.240101",
+      "customer_contacts": "admin@example.com",
+      "time_created": "2025-01-10",
+      "cpu_count": "128",
+      "compute_model": "ECPU",
+      "memory_size_in_gbs": "2880",
+      "max_memory_in_gbs": "2880",
+      "db_node_storage_size_in_gbs": "800",
+      "max_db_node_storage_in_gbs": "1600",
+      "db_server_version": "23.1.20.0.0.240101",
+      "monthly_db_server_version": "23.1.20.0.0.240101",
+      "monthly_storage_server_version": "23.1.20.0.0.240101",
+      "availability_domain": "AD-1",
+      "subscription_id": "N/A",
+      "next_maintenance": {
+        "display_name": "Quarterly maintenance",
+        "time_scheduled": "2026-07-15 02:00",
+        "maintenance_type": "SCHEDULED",
+        "maintenance_subtype": "QUARTERLY",
+        "patching_mode": "ROLLING",
+        "lifecycle_state": "SCHEDULED",
+        "target_db_server_version": "23.1.25.0.0",
+        "target_storage_server_version": "23.1.25.0.0"
+      },
+      "last_maintenance": {
+        "display_name": "Previous quarterly maintenance",
+        "time_scheduled": "2026-04-15 02:00",
+        "maintenance_type": "SCHEDULED",
+        "maintenance_subtype": "QUARTERLY",
+        "patching_mode": "ROLLING",
+        "lifecycle_state": "SUCCEEDED",
+        "target_db_server_version": "23.1.20.0.0",
+        "target_storage_server_version": "23.1.20.0.0"
+      },
+      "vm_clusters": [
+        {
+          "name": "exa-vmc-01",
+          "vm_cluster_id": "ocid1.cloudvmcluster.oc1.iad.example0001",
+          "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+          "system_version": "23.1.20.0.0.240101",
+          "lifecycle_state": "AVAILABLE",
+          "cpu_core_count": "64",
+          "memory_gb": "1440",
+          "license_model": "LICENSE_INCLUDED",
+          "data_storage_pct": "80",
+          "scan_dns_name": "scan01.example.com",
+          "scan_ips": "203.0.113.11, 203.0.113.12",
+          "scan_port": "1521",
+          "scan_tls_port": "2484",
+          "nsg_ids": "N/A",
+          "cluster_hostname": "exa-vmc-01",
+          "cluster_storage_size_tb": "40",
+          "gi_version": "19.22.0.0.0",
+          "time_created": "2025-01-15",
+          "ocpu_count": "64",
+          "node_count": "2",
+          "db_node_storage_size_in_gbs": "400",
+          "compute_model": "ECPU",
+          "availability_domain": "AD-1",
+          "zone_id": "N/A",
+          "subscription_id": "N/A",
+          "cloud_providers": "AZURE",
+          "tde_key_store_type": "ORACLE_MANAGED",
+          "client_subnet": {
+            "name": "client-subnet",
+            "cidr_block": "192.0.2.0/24"
+          },
+          "backup_subnet": {
+            "name": "backup-subnet",
+            "cidr_block": "198.51.100.0/24"
+          },
+          "db_nodes": [
+            {
+              "hostname": "exa-node-11",
+              "client_ip": "192.0.2.11",
+              "backup_ip": "198.51.100.11",
+              "lifecycle_state": "AVAILABLE",
+              "memory_size_in_gbs": "720",
+              "db_node_storage_size_in_gbs": "200",
+              "cpu_core_count": "32",
+              "fault_domain": "FAULT-DOMAIN-1"
+            },
+            {
+              "hostname": "exa-node-12",
+              "client_ip": "192.0.2.12",
+              "backup_ip": "198.51.100.12",
+              "lifecycle_state": "AVAILABLE",
+              "memory_size_in_gbs": "720",
+              "db_node_storage_size_in_gbs": "200",
+              "cpu_core_count": "32",
+              "fault_domain": "FAULT-DOMAIN-2"
+            }
+          ],
+          "db_homes": [
+            {
+              "name": "dbhome1",
+              "db_version": "19.22.0.0.0",
+              "databases": [
+                {
+                  "name": "DBONE",
+                  "db_id": "ocid1.database.oc1.iad.example0001",
+                  "db_unique_name": "DBONE_unq",
+                  "lifecycle_state": "AVAILABLE",
+                  "character_set": "AL32UTF8 / AL16UTF16",
+                  "dg_role": "PRIMARY",
+                  "dg_protection_mode": "MAXIMUM_PERFORMANCE",
+                  "dg_transport_type": "ASYNC",
+                  "dg_apply_lag": "0 seconds",
+                  "encryption": "Oracle-managed",
+                  "backup_enabled": "True",
+                  "full_backup_day": "SUNDAY",
+                  "backup_window": "SLOT_TWO",
+                  "full_backup_window": "SLOT_THREE",
+                  "recovery_window_days": "30",
+                  "backup_destination": "OBJECT_STORE",
+                  "data_storage_gb": "N/A",
+                  "reco_storage_gb": "N/A",
+                  "redo_storage_gb": "N/A",
+                  "connection_strings": {
+                    "cdbDefault": "db01.example.com:1521/DBONE_unq.example.com"
+                  },
+                  "pdbs": [
+                    {
+                      "name": "DBONE_PDB1",
+                      "lifecycle_state": "AVAILABLE",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    },
+                    {
+                      "name": "DBONE_PDB2",
+                      "lifecycle_state": "AVAILABLE",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    }
+                  ]
+                },
+                {
+                  "name": "DBTWO",
+                  "db_id": "ocid1.database.oc1.iad.example0002",
+                  "db_unique_name": "DBTWO_unq",
+                  "lifecycle_state": "AVAILABLE",
+                  "character_set": "AL32UTF8 / AL16UTF16",
+                  "dg_role": "PRIMARY",
+                  "dg_protection_mode": "MAXIMUM_PERFORMANCE",
+                  "dg_transport_type": "ASYNC",
+                  "dg_apply_lag": "0 seconds",
+                  "encryption": "Oracle-managed",
+                  "backup_enabled": "True",
+                  "full_backup_day": "SUNDAY",
+                  "backup_window": "SLOT_TWO",
+                  "full_backup_window": "SLOT_THREE",
+                  "recovery_window_days": "30",
+                  "backup_destination": "OBJECT_STORE",
+                  "data_storage_gb": "N/A",
+                  "reco_storage_gb": "N/A",
+                  "redo_storage_gb": "N/A",
+                  "connection_strings": {
+                    "cdbDefault": "db02.example.com:1521/DBTWO_unq.example.com"
+                  },
+                  "pdbs": [
+                    {
+                      "name": "DBTWO_PDB1",
+                      "lifecycle_state": "AVAILABLE",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    },
+                    {
+                      "name": "DBTWO_PDB2",
+                      "lifecycle_state": "AVAILABLE",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "available_updates": [
+            {
+              "description": "Jan 2026 GI release update",
+              "version": "19.27.0.0.0",
+              "update_type": "GI_PATCH",
+              "time_released": "2026-01-20",
+              "lifecycle_state": "AVAILABLE"
+            },
+            {
+              "description": "OS update",
+              "version": "24.1.5.0.0",
+              "update_type": "OS_UPDATE",
+              "time_released": "2026-02-10",
+              "lifecycle_state": "AVAILABLE"
+            }
+          ],
+          "metrics": null
+        },
+        {
+          "name": "exa-vmc-02",
+          "vm_cluster_id": "ocid1.cloudvmcluster.oc1.iad.example0002",
+          "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+          "system_version": "23.1.20.0.0.240101",
+          "lifecycle_state": "AVAILABLE",
+          "cpu_core_count": "64",
+          "memory_gb": "1440",
+          "license_model": "LICENSE_INCLUDED",
+          "data_storage_pct": "80",
+          "scan_dns_name": "scan02.example.com",
+          "scan_ips": "203.0.113.21, 203.0.113.22",
+          "scan_port": "1521",
+          "scan_tls_port": "2484",
+          "nsg_ids": "N/A",
+          "cluster_hostname": "exa-vmc-02",
+          "cluster_storage_size_tb": "40",
+          "gi_version": "19.22.0.0.0",
+          "time_created": "2025-01-15",
+          "ocpu_count": "64",
+          "node_count": "2",
+          "db_node_storage_size_in_gbs": "400",
+          "compute_model": "ECPU",
+          "availability_domain": "AD-1",
+          "zone_id": "N/A",
+          "subscription_id": "N/A",
+          "cloud_providers": "OCI (native)",
+          "tde_key_store_type": "ORACLE_MANAGED",
+          "client_subnet": {
+            "name": "client-subnet",
+            "cidr_block": "192.0.2.0/24"
+          },
+          "backup_subnet": {
+            "name": "backup-subnet",
+            "cidr_block": "198.51.100.0/24"
+          },
+          "db_nodes": [
+            {
+              "hostname": "exa-node-21",
+              "client_ip": "192.0.2.21",
+              "backup_ip": "198.51.100.21",
+              "lifecycle_state": "AVAILABLE",
+              "memory_size_in_gbs": "720",
+              "db_node_storage_size_in_gbs": "200",
+              "cpu_core_count": "32",
+              "fault_domain": "FAULT-DOMAIN-1"
+            },
+            {
+              "hostname": "exa-node-22",
+              "client_ip": "192.0.2.22",
+              "backup_ip": "198.51.100.22",
+              "lifecycle_state": "AVAILABLE",
+              "memory_size_in_gbs": "720",
+              "db_node_storage_size_in_gbs": "200",
+              "cpu_core_count": "32",
+              "fault_domain": "FAULT-DOMAIN-2"
+            }
+          ],
+          "db_homes": [
+            {
+              "name": "dbhome2",
+              "db_version": "19.22.0.0.0",
+              "databases": [
+                {
+                  "name": "DBTHREE",
+                  "db_id": "ocid1.database.oc1.iad.example0003",
+                  "db_unique_name": "DBTHREE_unq",
+                  "lifecycle_state": "FAILED",
+                  "character_set": "AL32UTF8 / AL16UTF16",
+                  "dg_role": "PRIMARY",
+                  "dg_protection_mode": "MAXIMUM_PERFORMANCE",
+                  "dg_transport_type": "ASYNC",
+                  "dg_apply_lag": "0 seconds",
+                  "encryption": "Oracle-managed",
+                  "backup_enabled": "True",
+                  "full_backup_day": "SUNDAY",
+                  "backup_window": "SLOT_TWO",
+                  "full_backup_window": "SLOT_THREE",
+                  "recovery_window_days": "30",
+                  "backup_destination": "OBJECT_STORE",
+                  "data_storage_gb": "N/A",
+                  "reco_storage_gb": "N/A",
+                  "redo_storage_gb": "N/A",
+                  "connection_strings": {
+                    "cdbDefault": "db03.example.com:1521/DBTHREE_unq.example.com"
+                  },
+                  "pdbs": [
+                    {
+                      "name": "DBTHREE_PDB1",
+                      "lifecycle_state": "AVAILABLE",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    },
+                    {
+                      "name": "DBTHREE_PDB2",
+                      "lifecycle_state": "AVAILABLE",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    }
+                  ]
+                },
+                {
+                  "name": "DBFOUR",
+                  "db_id": "ocid1.database.oc1.iad.example0004",
+                  "db_unique_name": "DBFOUR_unq",
+                  "lifecycle_state": "AVAILABLE",
+                  "character_set": "AL32UTF8 / AL16UTF16",
+                  "dg_role": "PRIMARY",
+                  "dg_protection_mode": "MAXIMUM_PERFORMANCE",
+                  "dg_transport_type": "ASYNC",
+                  "dg_apply_lag": "0 seconds",
+                  "encryption": "Oracle-managed",
+                  "backup_enabled": "True",
+                  "full_backup_day": "SUNDAY",
+                  "backup_window": "SLOT_TWO",
+                  "full_backup_window": "SLOT_THREE",
+                  "recovery_window_days": "30",
+                  "backup_destination": "OBJECT_STORE",
+                  "data_storage_gb": "N/A",
+                  "reco_storage_gb": "N/A",
+                  "redo_storage_gb": "N/A",
+                  "connection_strings": {
+                    "cdbDefault": "db04.example.com:1521/DBFOUR_unq.example.com"
+                  },
+                  "pdbs": [
+                    {
+                      "name": "DBFOUR_PDB1",
+                      "lifecycle_state": "AVAILABLE",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    },
+                    {
+                      "name": "DBFOUR_PDB2",
+                      "lifecycle_state": "FAILED",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "available_updates": [],
+          "metrics": {
+            "avg_cpu_pct": 42.5,
+            "max_cpu_pct": 88.0,
+            "avg_mem_pct": 61.2,
+            "max_mem_pct": 79.9,
+            "avg_storage_pct": 55.0,
+            "max_storage_gb": 20480.0
+          }
+        }
+      ],
+      "notes": "Sample infrastructure for tests"
+    }
+  ]
+}

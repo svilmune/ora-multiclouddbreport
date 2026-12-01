@@ -1,0 +1,6 @@
+{
+  "level": "light",
+  "base_branch": "main",
+  "test_command": "~/.venvs/ora-multiclouddbreport/bin/python -m pytest -q",
+  "scan_command": "python3 scripts/check_secrets.py"
+}

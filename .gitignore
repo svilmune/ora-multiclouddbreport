@@ -14,7 +14,13 @@ env/
 *.csv
 *.json
 *.txt
-!requirements.txt
+!requirements*.txt
+!constraints.txt
+!tests/golden/**
+
+# Local runs and tests
+runs/
+.pytest_cache/
 
 # OCI config / credentials
 *.pem
@@ -29,6 +35,20 @@ config
 .idea/
 .vscode/
 *.swp
+*.pdf
 
-# Claude Code local instructions
-claude.MD
+# Keys, wallets, env files
+*.p12
+*.sso
+*.jks
+*.zip
+Wallet_*
+tnsnames.ora
+sqlnet.ora
+ojdbc.properties
+.env*
+
+# tfg
+!.tfg/config.json
+env/*.local.*
+*.tfg-new
