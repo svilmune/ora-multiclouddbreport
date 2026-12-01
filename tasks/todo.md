@@ -5,7 +5,7 @@ plan → TDD → live validation (`$ORA_VALIDATE_PROFILE`, output in `runs/`) �
 
 **Release 3.0**
 
-- [ ] Phase 0: Foundations (venv, pytest harness, goldens, CI, live baseline): `2026-11-30-phase0-test-harness.md`
+- [x] Phase 0: Foundations (venv, pytest harness, goldens, CI, live baseline): `2026-11-30-phase0-test-harness.md`
 - [ ] Phase 1: Scan-issues ledger and exit codes: `2026-11-30-phase1-scan-issues.md`
 - [ ] Phase 2: Output parity (JSON, CSV)
 - [ ] Phase 3: Correctness batch (D4–D9, D17–D20, multicloud provider)

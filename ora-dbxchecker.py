@@ -126,6 +126,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta, timezone
@@ -133,6 +134,7 @@ from typing import Optional
 
 import click
 import oci
+from circuitbreaker import CircuitBreakerError  # oci dependency
 from oci.pagination import list_call_get_all_results
 from rich import box
 from rich.console import Console
@@ -153,7 +155,7 @@ log = logging.getLogger("ora-dbxchecker")
 # ---------------------------------------------------------------------------
 DATE_FORMAT = "%d-%b-%Y"
 MAX_WORKERS = 8
-VERSION = "2.2"
+VERSION = "3.0.dev0"
 
 GOOD_STATES = {"AVAILABLE", "READ_WRITE"}
 BAD_STATES = {"STOPPED", "TERMINATED", "FAILED"}
@@ -324,6 +326,7 @@ class VMCluster:
     db_nodes: list[DBNode] = field(default_factory=list)
     db_homes: list[DBHome] = field(default_factory=list)
     available_updates: list[VMClusterUpdate] = field(default_factory=list)
+    updates_unavailable: bool = False   # True when the update lookup failed
     metrics: Optional["ResourceMetrics"] = None
 
 
@@ -604,6 +607,145 @@ class BaseDBSystem:
     metrics: Optional[ResourceMetrics] = None
 
 # ---------------------------------------------------------------------------
+# Scan issues
+# ---------------------------------------------------------------------------
+
+# The OCI SDK vendors requests: a ConnectTimeout becomes oci.exceptions.ConnectTimeout and
+# every other transport error (read timeouts included) becomes oci.exceptions.RequestException.
+OCI_CALL_ERRORS = (
+    oci.exceptions.ServiceError,
+    oci.exceptions.RequestException,
+    oci.exceptions.ConnectTimeout,
+    CircuitBreakerError,  # raised by SDK clients while the breaker is open after sustained 429/5xx
+)
+
+ISSUE_MESSAGE_LIMIT = 300
+
+
+@dataclass
+class ScanIssue:
+    service: str    # discovery | exadata | exascale | adb | basedb | metrics | costs
+    operation: str  # SDK method name
+    region: str
+    scope: str      # compartment name/OCID, resource OCID or "tenancy"
+    status: str     # HTTP status, "timeout", "connection" or "error"
+    message: str
+
+
+def issue_status(exc: BaseException) -> str:
+    """Classify an exception as an HTTP status, "timeout", "connection", "circuit-open" or "error"."""
+    if isinstance(exc, oci.exceptions.ServiceError):
+        return str(exc.status)
+    if isinstance(exc, oci.exceptions.ConnectTimeout):
+        return "timeout"
+    if isinstance(exc, oci.exceptions.RequestException):
+        inner = exc.args[0] if exc.args else None
+        if isinstance(inner, oci._vendor.requests.exceptions.Timeout):
+            return "timeout"
+        return "connection"
+    if isinstance(exc, CircuitBreakerError):
+        return "circuit-open"
+    return "error"
+
+
+def _issue_message(exc: BaseException) -> str:
+    if isinstance(exc, oci.exceptions.ServiceError):
+        text = str(exc.message)
+    else:
+        text = f"{type(exc).__name__}: {exc}"
+    return text[:ISSUE_MESSAGE_LIMIT]
+
+
+class ScanIssueLog:
+    """Thread-safe collection of failed OCI calls."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._issues: list[ScanIssue] = []
+
+    def record(self, exc: BaseException, *, service: str, operation: str,
+               region: str, scope: str) -> None:
+        self.add(ScanIssue(service=service, operation=operation, region=region,
+                           scope=scope, status=issue_status(exc),
+                           message=_issue_message(exc)))
+
+    def add(self, issue: ScanIssue) -> None:
+        with self._lock:
+            self._issues.append(issue)
+
+    def items(self) -> list[ScanIssue]:
+        with self._lock:
+            copy = list(self._issues)
+        return sorted(copy, key=lambda i: (i.service, i.region, i.operation, i.scope))
+
+    def summary(self) -> list[dict]:
+        groups: dict[tuple[str, str, str], list[ScanIssue]] = {}
+        for issue in self.items():
+            groups.setdefault((issue.service, issue.operation, issue.status), []).append(issue)
+        rows = [
+            {
+                "service": service,
+                "operation": operation,
+                "status": status,
+                "count": len(members),
+                "regions": sorted({m.region for m in members}),
+                "example_scope": min(m.scope for m in members),
+            }
+            for (service, operation, status), members in groups.items()
+        ]
+        rows.sort(key=lambda r: (-r["count"], r["service"], r["operation"], r["status"]))
+        return rows
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._issues)
+
+
+def exit_code_for(issues: ScanIssueLog, resource_count: int) -> int:
+    """0 = complete, 3 = partial (issues and some resources), 4 = issues and no resources."""
+    if len(issues) == 0:
+        return 0
+    return 3 if resource_count > 0 else 4
+
+
+ISSUE_SUMMARY_MAX_ROWS = 10
+
+
+def print_issue_summary(console: Console, issues: ScanIssueLog, fmt: str,
+                        output_file: str | None) -> None:
+    """Print the grouped issue summary and a pointer to where the full list is."""
+    rows = issues.summary()
+    plain = dict(markup=False, highlight=False, soft_wrap=True)
+    for r in rows[:ISSUE_SUMMARY_MAX_ROWS]:
+        console.print(f"  {r['service']} {r['operation']} {r['status']} x{r['count']}", **plain)
+    if len(rows) > ISSUE_SUMMARY_MAX_ROWS:
+        console.print(f"  … and {len(rows) - ISSUE_SUMMARY_MAX_ROWS} more", **plain)
+    if fmt == "csv":
+        where = ("CSV output does not include scan issues yet; "
+                 "use --format json or xlsx for the full list.")
+    else:
+        where = f"See the Scan issues section in {output_file or 'the output above'}."
+    console.print(f"Scan incomplete: {len(issues)} issue(s). {where}", style="yellow", **plain)
+
+
+ISSUES_TITLE = "Scan issues"
+ISSUES_COMPLETE = "Scan complete: no access or API errors."
+UPDATES_UNKNOWN = "Unknown (update lookup failed; see Scan issues)"
+COST_UNAVAILABLE = "Cost data unavailable; see Scan issues."
+ISSUE_SUMMARY_HEADERS = ["Service", "Operation", "Status", "Count", "Regions", "Example scope"]
+ISSUE_ITEM_HEADERS = ["Service", "Operation", "Region", "Scope", "Status", "Message"]
+
+
+def _issues_lead(issues: "ScanIssueLog") -> str:
+    return (f"This report is incomplete: {len(issues)} OCI call(s) failed. "
+            "Data from the scopes below is missing.")
+
+
+def _has_cost_issue(issues: "ScanIssueLog | None") -> bool:
+    return issues is not None and any(i.service == "costs" for i in issues.items())
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -702,8 +844,12 @@ def build_region_clients(config: dict, signer, region: str):
 _VALID_AUTH_TYPES = {"config", "instance_principal", "resource_principal"}
 
 
-def build_oci_clients(profile: str, auth_type: str):
-    """Return (config_dict, signer, db_client, network_client, identity_client, dns_client, tmc_client, mon_client, usage_client)."""
+def build_oci_clients(profile: str, auth_type: str, *, issues: ScanIssueLog):
+    """Return (config_dict, signer, db_client, network_client, identity_client, dns_client,
+    tmc_client, mon_client, usage_client, region_subscriptions).
+
+    region_subscriptions is None when the lookup failed (recorded in issues) or no tenancy is known.
+    """
     if auth_type not in _VALID_AUTH_TYPES:
         raise ValueError(f"--auth must be one of: {', '.join(sorted(_VALID_AUTH_TYPES))}")
     signer = None
@@ -724,28 +870,31 @@ def build_oci_clients(profile: str, auth_type: str):
     # Usage API only works from the tenancy home region — detect it via region subscriptions
     home_region = config.get("region", "")
     tenancy_id = config.get("tenancy") or (signer.tenancy_id if signer else "")
+    region_subscriptions = None
     if tenancy_id:
         try:
-            subs = id_client.list_region_subscriptions(tenancy_id).data
-            for sub in subs:
-                if getattr(sub, "is_home_region", False):
-                    home_region = sub.region_name
-                    break
-        except Exception:
-            pass  # fall back to profile region
+            region_subscriptions = id_client.list_region_subscriptions(tenancy_id).data
+        except OCI_CALL_ERRORS as e:  # fall back to profile region
+            issues.record(e, service="discovery", operation="list_region_subscriptions",
+                          region="global", scope="tenancy")
+        for sub in region_subscriptions or []:
+            if getattr(sub, "is_home_region", False):
+                home_region = sub.region_name
+                break
     usage_kwargs = {"config": {**config, "region": home_region},
                     "retry_strategy": oci.retry.DEFAULT_RETRY_STRATEGY, "timeout": 60}
     if signer:
         usage_kwargs["signer"] = signer
     usage_client = oci.usage_api.UsageapiClient(**usage_kwargs)
-    return config, signer, db_client, net_client, id_client, dns_client, tmc_client, mon_client, usage_client
+    return (config, signer, db_client, net_client, id_client, dns_client, tmc_client, mon_client,
+            usage_client, region_subscriptions)
 
 # ---------------------------------------------------------------------------
 # Compartment Discovery
 # ---------------------------------------------------------------------------
 
 def discover_compartments(identity_client, root_compartment_id: str,
-                          console: Console) -> tuple[list[str], dict[str, str]]:
+                          console: Console, *, issues: ScanIssueLog) -> tuple[list[str], dict[str, str]]:
     """Return (compartment_id_list, {id: name}) under the given root."""
     with console.status("[bold cyan]Discovering compartments…", spinner="dots"):
         name_map: dict[str, str] = {}
@@ -759,24 +908,24 @@ def discover_compartments(identity_client, root_compartment_id: str,
             )
             compartments = [root_compartment_id] + [c.id for c in resp.data]
             name_map = {c.id: c.name for c in resp.data}
-        except oci.exceptions.ServiceError as e:
-            if e.status in (401, 403):
-                log.warning("Permission denied listing compartments: %s", e.message)
-                compartments = [root_compartment_id]
-            else:
-                raise
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to list compartments: %s", _issue_message(e))
+            issues.record(e, service="discovery", operation="list_compartments",
+                          region="global", scope=root_compartment_id)
+            compartments = [root_compartment_id]
         # Resolve root compartment name
         try:
             name_map[root_compartment_id] = identity_client.get_compartment(
                 root_compartment_id).data.name
-        except oci.exceptions.ServiceError:
+        except OCI_CALL_ERRORS:  # scan-issue: ignore (name lookup; falls back to the OCID)
             name_map[root_compartment_id] = root_compartment_id
     console.print(f"  Found [bold]{len(compartments)}[/bold] accessible compartments")
     return compartments, name_map
 
 
-def discover_infrastructures(db_client, compartment_ids: list[str], console: Console,
-                             hide_terminated: bool = True) -> list[tuple[str, str]]:
+def discover_infrastructures(db_client, compartment_ids: list[str], console: Console, *,
+                             hide_terminated: bool = True, issues: ScanIssueLog, region: str,
+                             comp_name_map: dict[str, str]) -> list[tuple[str, str]]:
     """Return [(infra_ocid, compartment_id), …] across all compartments."""
     results: list[tuple[str, str]] = []
 
@@ -799,11 +948,11 @@ def discover_infrastructures(db_client, compartment_ids: list[str], console: Con
                     (infra.id, cid) for infra in resp.data
                     if not hide_terminated or infra.lifecycle_state != "TERMINATED"
                 ]
-            except oci.exceptions.ServiceError as e:
-                if e.status in (401, 403, 404):
-                    log.debug("Skipping compartment %s: %s", cid, e.message)
-                    return []
-                raise
+            except OCI_CALL_ERRORS as e:
+                log.debug("Skipping compartment %s: %s", cid, _issue_message(e))
+                issues.record(e, service="exadata", operation="list_cloud_exadata_infrastructures",
+                              region=region, scope=comp_name_map.get(cid, cid))
+                return []
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             futures = {pool.submit(_scan, cid): cid for cid in compartment_ids}
@@ -824,7 +973,8 @@ class ExadataCollector:
                  dns_client=None, tmc_client=None, mon_client=None,
                  skip_db_info: bool = False, include_metrics: bool = False,
                  hide_terminated: bool = True,
-                 comp_name_map: dict | None = None):
+                 comp_name_map: dict | None = None,
+                 *, issues: ScanIssueLog, region: str):
         self.db = db_client
         self.net = net_client
         self.identity = identity_client
@@ -834,6 +984,8 @@ class ExadataCollector:
         self.skip_db_info = skip_db_info
         self.include_metrics = include_metrics
         self.hide_terminated = hide_terminated
+        self.issues = issues
+        self.region = region
         self._comp_name_map: dict = comp_name_map or {}
         self._subnet_cache: dict[str, SubnetInfo] = {}
         self._zone_name_cache: dict[str, str] = {}
@@ -852,8 +1004,8 @@ class ExadataCollector:
         if self.dns:
             try:
                 name = self.dns.get_zone(zone_ocid).data.name
-            except oci.exceptions.ServiceError as e:
-                log.debug("Failed to resolve zone OCID %s: %s", zone_ocid, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (name lookup; falls back to the OCID)
+                log.debug("Failed to resolve zone OCID %s: %s", zone_ocid, _issue_message(e))
         self._zone_name_cache[zone_ocid] = name
         return name
 
@@ -879,8 +1031,8 @@ class ExadataCollector:
                     name = service
                 elif classic != "N/A":
                     name = classic
-            except oci.exceptions.ServiceError as e:
-                log.debug("Failed to resolve subscription OCID %s: %s", sub_ocid, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (name lookup; falls back to the OCID)
+                log.debug("Failed to resolve subscription OCID %s: %s", sub_ocid, _issue_message(e))
         self._sub_name_cache[sub_ocid] = name
         return name
 
@@ -902,8 +1054,10 @@ class ExadataCollector:
                 target_db_server_version=_s(m.target_db_server_version),
                 target_storage_server_version=_s(m.target_storage_server_version),
             )
-        except oci.exceptions.ServiceError as e:
-            log.debug("Failed to resolve maintenance run %s: %s", run_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to resolve maintenance run %s: %s", run_id, _issue_message(e))
+            self.issues.record(e, service="exadata", operation="get_maintenance_run",
+                               region=self.region, scope=run_id)
             return None
 
     def collect_infrastructure(self, infra_id: str, compartment_id: str, region: str = "N/A") -> ExadataInfrastructure:
@@ -916,7 +1070,7 @@ class ExadataCollector:
         else:
             try:
                 comp_name = self.identity.get_compartment(compartment_id).data.name
-            except oci.exceptions.ServiceError:
+            except OCI_CALL_ERRORS:  # scan-issue: ignore (name lookup; falls back to the OCID)
                 comp_name = compartment_id
 
         contacts = "N/A"
@@ -954,49 +1108,57 @@ class ExadataCollector:
             last_maintenance=self._resolve_maintenance_run(d.last_maintenance_run_id),
         )
 
-        # Fetch VM clusters
-        vm_clusters_resp = list_call_get_all_results(
-            self.db.list_cloud_vm_clusters,
-            compartment_id=compartment_id,
-            cloud_exadata_infrastructure_id=infra_id,
-        )
+        # Fetch VM clusters. A failed list is recorded and the infrastructure kept with
+        # zero clusters (None = the list failed).
+        def _list_vm_clusters(**filters) -> list | None:
+            try:
+                return list_call_get_all_results(
+                    self.db.list_cloud_vm_clusters,
+                    compartment_id=compartment_id,
+                    **filters,
+                ).data
+            except OCI_CALL_ERRORS as e:
+                log.debug("Failed to list VM clusters for %s: %s", infra_id, _issue_message(e))
+                self.issues.record(e, service="exadata", operation="list_cloud_vm_clusters",
+                                   region=self.region, scope=infra_id)
+                return None
+
+        vm_list = _list_vm_clusters(cloud_exadata_infrastructure_id=infra_id)
 
         # Fallback for legacy fixed-shape Exadata: the infra-ID filter may miss old clusters.
-        if not vm_clusters_resp.data and _is_legacy_shape(infra.shape):
+        if vm_list == [] and _is_legacy_shape(infra.shape):
             log.debug(
                 "No VM clusters found via infra filter for legacy shape %s; retrying without filter",
                 infra.shape,
             )
-            all_vms = list_call_get_all_results(
-                self.db.list_cloud_vm_clusters,
-                compartment_id=compartment_id,
-            )
-            matched = [
-                vm for vm in all_vms.data
+            all_vms = _list_vm_clusters()
+            vm_list = None if all_vms is None else [
+                vm for vm in all_vms
                 if getattr(vm, "cloud_exadata_infrastructure_id", None) == infra_id
             ]
-            vm_clusters_resp = type("_R", (), {"data": matched})()
 
-        if not vm_clusters_resp.data and _is_legacy_shape(infra.shape):
+        if vm_list == [] and _is_legacy_shape(infra.shape):
             infra.notes = (
                 f"No VM clusters found for legacy shape '{infra.shape}'. "
                 "OCI may not expose cloud VM cluster details for this infrastructure generation."
             )
 
         vm_data = [
-            vm for vm in vm_clusters_resp.data
+            vm for vm in vm_list or []
             if not self.hide_terminated or vm.lifecycle_state != "TERMINATED"
         ]
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-            futures = [
-                pool.submit(self._collect_vm_cluster, vm, infra_id, compartment_id)
+            futures = {
+                pool.submit(self._collect_vm_cluster, vm, infra_id, compartment_id): vm.id
                 for vm in vm_data
-            ]
+            }
             for f in as_completed(futures):
                 try:
                     infra.vm_clusters.append(f.result())
                 except Exception as exc:
-                    log.warning("Error collecting VM cluster: %s", exc)
+                    log.debug("Error collecting VM cluster: %s", exc)
+                    self.issues.record(exc, service="exadata", operation="collect_vm_cluster",
+                                       region=self.region, scope=futures[f])
 
         return infra
 
@@ -1054,13 +1216,15 @@ class ExadataCollector:
             cluster.db_homes = self._collect_db_homes(vm.id, compartment_id)
 
         # Available updates (OS / GI)
-        cluster.available_updates = self._collect_vm_cluster_updates(vm.id)
+        cluster.available_updates, updates_ok = self._collect_vm_cluster_updates(vm.id)
+        cluster.updates_unavailable = not updates_ok
 
         # 7-day usage metrics (optional)
         if self.include_metrics and self.mon:
             cluster.metrics = collect_metrics(
                 self.mon, compartment_id, vm.id,
                 namespace="oci_database", include_memory=True,
+                region=self.region, issues=self.issues,
             )
 
         return cluster
@@ -1076,6 +1240,7 @@ class ExadataCollector:
         original bash script.
         """
         nodes: list[DBNode] = []
+        list_error = None
 
         # Try list_db_nodes first (simpler path)
         try:
@@ -1092,14 +1257,16 @@ class ExadataCollector:
                         if n.vnic_id:
                             vnic = self.net.get_vnic(n.vnic_id).data
                             client_ip = _s(vnic.private_ip)
-                    except oci.exceptions.ServiceError:
-                        pass
+                    except OCI_CALL_ERRORS as e:
+                        self.issues.record(e, service="exadata", operation="get_vnic",
+                                           region=self.region, scope=n.vnic_id)
                     try:
                         if n.vnic2_id:
                             vnic2 = self.net.get_vnic(n.vnic2_id).data
                             backup_ip = _s(vnic2.private_ip)
-                    except oci.exceptions.ServiceError:
-                        pass
+                    except OCI_CALL_ERRORS as e:
+                        self.issues.record(e, service="exadata", operation="get_vnic",
+                                           region=self.region, scope=n.vnic2_id)
                     return DBNode(
                         hostname=_s(n.hostname),
                         client_ip=client_ip,
@@ -1114,14 +1281,16 @@ class ExadataCollector:
                 with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
                     nodes = list(pool.map(_resolve_node, resp.data))
                 return nodes
-        except oci.exceptions.ServiceError as e:
-            if e.status in (401, 403):
-                log.warning("Permission denied listing DB nodes for %s: %s", vm_cluster_id, e.message)
-            else:
-                log.debug("list_db_nodes failed (%s), falling back to db-server path", e.message)
+        except OCI_CALL_ERRORS as e:  # scan-issue: ignore (recovering fallback: db-server path records its own failures)
+            log.debug("list_db_nodes failed for %s (%s), falling back to db-server path",
+                      vm_cluster_id, _issue_message(e))
+            list_error = e
 
         # Fallback: db-server → db-node → VNIC
         if not db_server_ids:
+            if list_error is not None:  # no second path to recover through
+                self.issues.record(list_error, service="exadata", operation="list_db_nodes",
+                                   region=self.region, scope=vm_cluster_id)
             return nodes
 
         # Step 1: fetch all servers in parallel to collect their node_id lists
@@ -1131,8 +1300,10 @@ class ExadataCollector:
                     server_id, exadata_infrastructure_id=infra_id
                 ).data
                 return srv.db_node_ids or []
-            except oci.exceptions.ServiceError as e:
-                log.debug("Failed to get db server %s: %s", server_id, e.message)
+            except OCI_CALL_ERRORS as e:
+                log.debug("Failed to get db server %s: %s", server_id, _issue_message(e))
+                self.issues.record(e, service="exadata", operation="get_db_server",
+                                   region=self.region, scope=server_id)
                 return []
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
@@ -1150,13 +1321,15 @@ class ExadataCollector:
                 if nd.vnic_id:
                     try:
                         client_ip = _s(self.net.get_vnic(nd.vnic_id).data.private_ip)
-                    except oci.exceptions.ServiceError:
-                        pass
+                    except OCI_CALL_ERRORS as e:
+                        self.issues.record(e, service="exadata", operation="get_vnic",
+                                           region=self.region, scope=nd.vnic_id)
                 if nd.vnic2_id:
                     try:
                         backup_ip = _s(self.net.get_vnic(nd.vnic2_id).data.private_ip)
-                    except oci.exceptions.ServiceError:
-                        pass
+                    except OCI_CALL_ERRORS as e:
+                        self.issues.record(e, service="exadata", operation="get_vnic",
+                                           region=self.region, scope=nd.vnic2_id)
                 return DBNode(
                     hostname=_s(nd.hostname),
                     client_ip=client_ip,
@@ -1167,19 +1340,27 @@ class ExadataCollector:
                     cpu_core_count=_s(nd.cpu_core_count),
                     fault_domain=_s(nd.fault_domain),
                 )
-            except oci.exceptions.ServiceError as e:
-                log.debug("Failed to get db node %s: %s", node_id, e.message)
+            except OCI_CALL_ERRORS as e:
+                log.debug("Failed to get db node %s: %s", node_id, _issue_message(e))
+                self.issues.record(e, service="exadata", operation="get_db_node",
+                                   region=self.region, scope=node_id)
                 return None
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
             results = list(pool.map(_resolve_fallback_node, all_node_ids))
         nodes.extend(n for n in results if n is not None)
+        if not nodes and list_error is not None:  # the fallback recovered nothing
+            self.issues.record(list_error, service="exadata", operation="list_db_nodes",
+                               region=self.region, scope=vm_cluster_id)
         return nodes
 
     # -- VM Cluster Updates ---------------------------------------------------
 
-    def _collect_vm_cluster_updates(self, vm_cluster_id: str) -> list[VMClusterUpdate]:
-        """Fetch available OS/GI updates for a Cloud VM Cluster."""
+    def _collect_vm_cluster_updates(self, vm_cluster_id: str) -> tuple[list[VMClusterUpdate], bool]:
+        """Fetch available OS/GI updates for a Cloud VM Cluster.
+
+        Returns (updates, ok); ok is False when the lookup failed.
+        """
         updates: list[VMClusterUpdate] = []
         try:
             resp = list_call_get_all_results(
@@ -1194,9 +1375,12 @@ class ExadataCollector:
                     time_released=_format_date(u.time_released),
                     lifecycle_state=_s(u.lifecycle_state),
                 ))
-        except oci.exceptions.ServiceError as e:
-            log.debug("Failed to list VM cluster updates for %s: %s", vm_cluster_id, e.message)
-        return updates
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to list VM cluster updates for %s: %s", vm_cluster_id, _issue_message(e))
+            self.issues.record(e, service="exadata", operation="list_cloud_vm_cluster_updates",
+                               region=self.region, scope=vm_cluster_id)
+            return updates, False
+        return updates, True
 
     # -- Subnets --------------------------------------------------------------
 
@@ -1208,7 +1392,9 @@ class ExadataCollector:
         try:
             s = self.net.get_subnet(subnet_id).data
             info = SubnetInfo(name=_s(s.display_name), cidr_block=_s(s.cidr_block))
-        except oci.exceptions.ServiceError:
+        except OCI_CALL_ERRORS as e:
+            self.issues.record(e, service="exadata", operation="get_subnet",
+                               region=self.region, scope=subnet_id)
             info = SubnetInfo()
         self._subnet_cache[subnet_id] = info
         return info
@@ -1223,8 +1409,9 @@ class ExadataCollector:
             try:
                 resp = self.net.get_private_ip(ip_id)
                 ips.append(_s(resp.data.ip_address))
-            except oci.exceptions.ServiceError:
-                pass
+            except OCI_CALL_ERRORS as e:
+                self.issues.record(e, service="exadata", operation="get_private_ip",
+                                   region=self.region, scope=ip_id)
         return ", ".join(ips) if ips else "N/A"
 
     # -- NSGs -----------------------------------------------------------------
@@ -1239,7 +1426,7 @@ class ExadataCollector:
                 continue
             try:
                 name = _s(self.net.get_network_security_group(nsg_id).data.display_name)
-            except oci.exceptions.ServiceError:
+            except OCI_CALL_ERRORS:  # scan-issue: ignore (name lookup; falls back to the OCID)
                 name = nsg_id
             self._nsg_name_cache[nsg_id] = name
             names.append(name)
@@ -1255,8 +1442,10 @@ class ExadataCollector:
                 compartment_id=compartment_id,
                 vm_cluster_id=vm_cluster_id,
             )
-        except oci.exceptions.ServiceError as e:
-            log.warning("Failed to list DB homes: %s", e.message)
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to list DB homes: %s", _issue_message(e))
+            self.issues.record(e, service="exadata", operation="list_db_homes",
+                               region=self.region, scope=vm_cluster_id)
             return homes
 
         for h in resp.data:
@@ -1274,8 +1463,10 @@ class ExadataCollector:
                 compartment_id=compartment_id,
                 db_home_id=db_home_id,
             )
-        except oci.exceptions.ServiceError as e:
-            log.warning("Failed to list databases: %s", e.message)
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to list databases: %s", _issue_message(e))
+            self.issues.record(e, service="exadata", operation="list_databases",
+                               region=self.region, scope=db_home_id)
             return dbs
 
         for d in resp.data:
@@ -1376,8 +1567,10 @@ class ExadataCollector:
                 self.db.list_pluggable_databases,
                 database_id=database_id,
             )
-        except oci.exceptions.ServiceError as e:
-            log.debug("Failed to list PDBs for %s: %s", database_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to list PDBs for %s: %s", database_id, _issue_message(e))
+            self.issues.record(e, service="exadata", operation="list_pluggable_databases",
+                               region=self.region, scope=database_id)
             return pdbs
 
         for p in resp.data:
@@ -1416,7 +1609,8 @@ def _pdb_encryption(pdb_obj, cdb_encryption: str) -> str:
     return "OCI KMS" if getattr(pdb_obj, "kms_key_id", None) else cdb_encryption
 
 
-def _collect_pdbs_for(db_client, database_id: str, cdb_encryption: str = "N/A") -> list:
+def _collect_pdbs_for(db_client, database_id: str, cdb_encryption: str = "N/A", *,
+                      issues: ScanIssueLog, service: str, region: str) -> list:
     """Collect pluggable databases for a given CDB database ID."""
     pdbs: list[PDB] = []
     try:
@@ -1424,8 +1618,10 @@ def _collect_pdbs_for(db_client, database_id: str, cdb_encryption: str = "N/A") 
             db_client.list_pluggable_databases,
             database_id=database_id,
         )
-    except oci.exceptions.ServiceError as e:
-        log.debug("Failed to list PDBs for %s: %s", database_id, e.message)
+    except OCI_CALL_ERRORS as e:
+        log.debug("Failed to list PDBs for %s: %s", database_id, _issue_message(e))
+        issues.record(e, service=service, operation="list_pluggable_databases",
+                      region=region, scope=database_id)
         return pdbs
     for p in resp.data:
         conn = {}
@@ -1450,7 +1646,8 @@ def _collect_pdbs_for(db_client, database_id: str, cdb_encryption: str = "N/A") 
     return pdbs
 
 
-def _collect_databases_for(db_client, compartment_id: str, db_home_id: str) -> list:
+def _collect_databases_for(db_client, compartment_id: str, db_home_id: str, *,
+                           issues: ScanIssueLog, service: str, region: str) -> list:
     """Collect databases for a given DB home ID."""
     dbs: list[Database] = []
     try:
@@ -1459,8 +1656,10 @@ def _collect_databases_for(db_client, compartment_id: str, db_home_id: str) -> l
             compartment_id=compartment_id,
             db_home_id=db_home_id,
         )
-    except oci.exceptions.ServiceError as e:
-        log.warning("Failed to list databases: %s", e.message)
+    except OCI_CALL_ERRORS as e:
+        log.debug("Failed to list databases: %s", _issue_message(e))
+        issues.record(e, service=service, operation="list_databases",
+                      region=region, scope=db_home_id)
         return dbs
 
     for d in resp.data:
@@ -1540,14 +1739,16 @@ def _collect_databases_for(db_client, compartment_id: str, db_home_id: str) -> l
             redo_storage_gb=redo_storage_gb,
             connection_strings=conn,
         )
-        db.pdbs = _collect_pdbs_for(db_client, d.id, cdb_encryption=encryption)
+        db.pdbs = _collect_pdbs_for(db_client, d.id, cdb_encryption=encryption,
+                                    issues=issues, service=service, region=region)
         dbs.append(db)
     return dbs
 
 
 def _collect_db_homes_for(db_client, compartment_id: str,
                            vm_cluster_id: str = None,
-                           db_system_id: str = None) -> list:
+                           db_system_id: str = None, *,
+                           issues: ScanIssueLog, service: str, region: str) -> list:
     """Collect DB homes for a VM cluster or DB system."""
     homes: list[DBHome] = []
     kwargs: dict = {"compartment_id": compartment_id}
@@ -1557,15 +1758,18 @@ def _collect_db_homes_for(db_client, compartment_id: str,
         kwargs["db_system_id"] = db_system_id
     try:
         resp = list_call_get_all_results(db_client.list_db_homes, **kwargs)
-    except oci.exceptions.ServiceError as e:
-        if e.status not in (400, 401, 403, 404):
-            log.warning("Failed to list DB homes: %s", e.message)
-        else:
+    except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = list_db_homes unsupported for this resource; the rest is recorded)
+        if isinstance(e, oci.exceptions.ServiceError) and e.status == 400:
             log.debug("Skipping DB homes (unsupported for this resource/shape): %s", e.message)
+        else:
+            log.debug("Failed to list DB homes: %s", _issue_message(e))
+            issues.record(e, service=service, operation="list_db_homes",
+                          region=region, scope=vm_cluster_id or db_system_id)
         return homes
     for h in resp.data:
         home = DBHome(name=_s(h.display_name), db_version=_s(h.db_version))
-        home.databases = _collect_databases_for(db_client, compartment_id, h.id)
+        home.databases = _collect_databases_for(db_client, compartment_id, h.id,
+                                                issues=issues, service=service, region=region)
         homes.append(home)
     return homes
 
@@ -1638,16 +1842,20 @@ def _fmt_num(val) -> str:
 
 
 def collect_metrics(mon_client, compartment_id: str, resource_id: str,
-                    namespace: str, include_memory: bool = False) -> ResourceMetrics:
+                    namespace: str, include_memory: bool = False, *,
+                    region: str, issues: ScanIssueLog) -> ResourceMetrics:
     """Query OCI Monitoring for 7-day CPU / Memory / Storage metrics.
 
     Returns ResourceMetrics with None fields on any API error or empty response.
+    A failing resource is recorded once: the first failing query.
     """
     end_time   = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
     m = ResourceMetrics()
+    recorded = False
 
     def _query(ns, mql):
+        nonlocal recorded
         try:
             resp = mon_client.summarize_metrics_data(
                 compartment_id=compartment_id,
@@ -1661,7 +1869,12 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
             )
             pts = [dp.value for md in resp.data for dp in md.aggregated_datapoints]
             return pts
-        except oci.exceptions.ServiceError:
+        except OCI_CALL_ERRORS as e:
+            log.debug("Metrics query failed for %s: %s", resource_id, _issue_message(e))
+            if not recorded:
+                recorded = True
+                issues.record(e, service="metrics", operation="summarize_metrics_data",
+                              region=region, scope=resource_id)
             return []
 
     cpu_mean_pts = _query(namespace, f'CpuUtilization[1h]{{resourceId="{resource_id}"}}.mean()')
@@ -1686,11 +1899,12 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
 
 
 def collect_costs(usage_client, tenant_id: str,
-                  comp_name_map: dict | None = None) -> dict[str, list[CostEntry]]:
+                  comp_name_map: dict | None = None, *,
+                  issues: ScanIssueLog) -> dict[str, list[CostEntry]]:
     """Query OCI Usage API for DB costs in two windows: last 1 day and last 30 days.
 
     Returns dict mapping compartment_id → list[CostEntry] sorted by 30d cost desc.
-    Returns empty dict on any error — costs are optional and never fatal.
+    Returns empty dict on any error (recorded once) — costs are optional and never fatal.
     """
     now         = datetime.now(timezone.utc)
     today       = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1698,7 +1912,7 @@ def collect_costs(usage_client, tenant_id: str,
     day_start   = today
     month_start = (today - timedelta(days=30))
 
-    def _query(time_start, time_end) -> list:
+    def _query(time_start, time_end) -> list | None:
         try:
             resp = usage_client.request_summarized_usages(
                 oci.usage_api.models.RequestSummarizedUsagesDetails(
@@ -1713,12 +1927,18 @@ def collect_costs(usage_client, tenant_id: str,
                 )
             )
             return resp.data.items if resp.data and resp.data.items else []
-        except oci.exceptions.ServiceError as e:
-            log.warning("Cost API query failed (%s %s): %s", e.status, e.code, e.message)
-            return []
+        except OCI_CALL_ERRORS as e:
+            log.debug("Cost API query failed: %s", _issue_message(e))
+            issues.record(e, service="costs", operation="request_summarized_usages",
+                          region="global", scope="tenancy")
+            return None
 
-    daily_items   = _query(day_start, tomorrow)
+    daily_items = _query(day_start, tomorrow)
+    if daily_items is None:
+        return {}
     monthly_items = _query(month_start, tomorrow)
+    if monthly_items is None:
+        return {}
 
     def _is_db_service(service: str) -> bool:
         s = (service or "").upper()
@@ -1782,7 +2002,8 @@ def _exadata_sku_category(sku_name: str) -> str | None:
     return None
 
 
-def collect_resource_costs(usage_client, tenant_id: str) -> dict[str, dict]:
+def collect_resource_costs(usage_client, tenant_id: str, *,
+                           issues: ScanIssueLog) -> dict[str, dict]:
     """Query OCI Usage API grouped by resourceId for Exadata SKU cost breakdown.
 
     Returns dict mapping resource_id → {
@@ -1791,13 +2012,13 @@ def collect_resource_costs(usage_client, tenant_id: str) -> dict[str, dict]:
         "currency": str,
     }
     Only Exadata SKUs (matching EXADATA_COST_CATEGORIES) are included.
-    Returns {} on any error.
+    Returns {} on any error (recorded once).
     """
     today       = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     tomorrow    = today + timedelta(days=1)
     month_start = today - timedelta(days=30)
 
-    def _query(time_start, time_end) -> list:
+    def _query(time_start, time_end) -> list | None:
         try:
             resp = usage_client.request_summarized_usages(
                 oci.usage_api.models.RequestSummarizedUsagesDetails(
@@ -1811,17 +2032,25 @@ def collect_resource_costs(usage_client, tenant_id: str) -> dict[str, dict]:
                 )
             )
             return resp.data.items if resp.data and resp.data.items else []
-        except oci.exceptions.ServiceError as e:
-            log.warning("Resource cost query failed (%s %s): %s", e.status, e.code, e.message)
-            return []
+        except OCI_CALL_ERRORS as e:
+            log.debug("Resource cost query failed: %s", _issue_message(e))
+            issues.record(e, service="costs", operation="request_summarized_usages",
+                          region="global", scope="tenancy")
+            return None
 
     def _zero_cats() -> dict:
         return {cat: 0.0 for cat, _ in EXADATA_COST_CATEGORIES}
 
     result: dict[str, dict] = {}
 
-    for window, items in [("30d", _query(month_start, tomorrow)),
-                           ("daily", _query(today, tomorrow))]:
+    monthly_items = _query(month_start, tomorrow)
+    if monthly_items is None:
+        return {}
+    daily_items = _query(today, tomorrow)
+    if daily_items is None:
+        return {}
+
+    for window, items in [("30d", monthly_items), ("daily", daily_items)]:
         for item in items:
             cat = _exadata_sku_category(_s(item.sku_name))
             if cat is None:
@@ -1861,7 +2090,7 @@ def _build_compartment_infra_map(infras, exascale_vaults, avm_clusters,
 
 def collect_exascale(db_client, network_client, compartment_ids: list,
                      comp_name_map: dict, err_console, region: str = "N/A",
-                     hide_terminated: bool = True) -> list:
+                     hide_terminated: bool = True, *, issues: ScanIssueLog) -> list:
     """Collect Exascale storage vaults with their VM clusters, DB homes, and databases."""
     vaults: list[ExascaleStorageVault] = []
     subnet_cache: dict = {}
@@ -1874,7 +2103,10 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
         try:
             s = network_client.get_subnet(subnet_id).data
             info = SubnetInfo(name=_s(s.display_name), cidr_block=_s(s.cidr_block))
-        except oci.exceptions.ServiceError:
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to get subnet %s: %s", subnet_id, _issue_message(e))
+            issues.record(e, service="exascale", operation="get_subnet",
+                          region=region, scope=subnet_id)
             info = SubnetInfo()
         subnet_cache[subnet_id] = info
         return info
@@ -1885,10 +2117,10 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
                 db_client.list_exascale_db_storage_vaults,
                 compartment_id=comp_id,
             )
-        except oci.exceptions.ServiceError as e:
-            if e.status in (401, 403, 404):
-                continue
-            log.warning("Failed to list Exascale vaults in %s: %s", comp_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to list Exascale vaults in %s: %s", comp_id, _issue_message(e))
+            issues.record(e, service="exascale", operation="list_exascale_db_storage_vaults",
+                          region=region, scope=comp_name_map.get(comp_id, comp_id))
             continue
 
         for v in resp.data:
@@ -1931,12 +2163,15 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
                         time_created=_format_date(vc.time_created),
                     )
                     cluster.db_homes = _collect_db_homes_for(
-                        db_client, comp_id, vm_cluster_id=vc.id
+                        db_client, comp_id, vm_cluster_id=vc.id,
+                        issues=issues, service="exascale", region=region,
                     )
                     vault.vm_clusters.append(cluster)
-            except oci.exceptions.ServiceError as e:
-                log.warning("Failed to list Exascale VM clusters for vault %s: %s",
-                            v.id, e.message)
+            except OCI_CALL_ERRORS as e:
+                log.debug("Failed to list Exascale VM clusters for vault %s: %s",
+                          v.id, _issue_message(e))
+                issues.record(e, service="exascale", operation="list_exadb_vm_clusters",
+                              region=region, scope=v.id)
             vaults.append(vault)
 
     if vaults:
@@ -1950,7 +2185,8 @@ def collect_exascale(db_client, network_client, compartment_ids: list,
 
 def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
                   network_client, is_dedicated: bool, container_id: str = "",
-                  region: str = "N/A") -> "AutonomousDB":
+                  region: str = "N/A", *, issues: ScanIssueLog,
+                  scan_region: str) -> "AutonomousDB":
     """Build an AutonomousDB dataclass from an OCI AutonomousDatabase response object."""
     # Compute: ECPU uses compute_count; OCPU uses cpu_core_count / ocpu_count
     compute_model = _s(getattr(d, "compute_model", None))
@@ -1971,7 +2207,10 @@ def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
             try:
                 s = network_client.get_subnet(subnet_id).data
                 subnet_cache[subnet_id] = _s(s.display_name)
-            except oci.exceptions.ServiceError:
+            except OCI_CALL_ERRORS as e:
+                log.debug("Failed to get subnet %s: %s", subnet_id, _issue_message(e))
+                issues.record(e, service="adb", operation="get_subnet",
+                              region=scan_region, scope=subnet_id)
                 subnet_cache[subnet_id] = subnet_id
         subnet_name = subnet_cache[subnet_id]
 
@@ -2092,7 +2331,7 @@ def _adb_from_oci(d, comp_id: str, comp_name: str, subnet_cache: dict,
 def collect_adb(db_client, network_client, compartment_ids: list,
                 comp_name_map: dict, err_console, region: str = "N/A",
                 mon_client=None, include_metrics: bool = False,
-                hide_terminated: bool = True) -> tuple:
+                hide_terminated: bool = True, *, issues: ScanIssueLog) -> tuple:
     """Collect AVM clusters (dedicated ADB) and serverless Autonomous Databases."""
     avm_clusters: list[CloudAutonomousVmCluster] = []
     adb_serverless: list[AutonomousDB] = []
@@ -2152,24 +2391,32 @@ def collect_adb(db_client, network_client, compartment_ids: list,
                                 db_obj = _adb_from_oci(
                                     d, comp_id, comp_name, subnet_cache, network_client,
                                     is_dedicated=True, container_id=c.id,
+                                    issues=issues, scan_region=region,
                                 )
                                 if include_metrics and mon_client:
                                     db_obj.metrics = collect_metrics(
                                         mon_client, comp_id, d.id,
                                         namespace="oci_autonomous_database",
+                                        region=region, issues=issues,
                                     )
                                 container.databases.append(db_obj)
-                        except oci.exceptions.ServiceError as e:
-                            log.warning("Failed to list ADBs for container %s: %s",
-                                        c.id, e.message)
+                        except OCI_CALL_ERRORS as e:
+                            log.debug("Failed to list ADBs for container %s: %s",
+                                      c.id, _issue_message(e))
+                            issues.record(e, service="adb", operation="list_autonomous_databases",
+                                          region=region, scope=c.id)
                         cluster.containers.append(container)
-                except oci.exceptions.ServiceError as e:
-                    log.warning("Failed to list ACDs for AVM cluster %s: %s",
-                                avm.id, e.message)
+                except OCI_CALL_ERRORS as e:
+                    log.debug("Failed to list ACDs for AVM cluster %s: %s",
+                              avm.id, _issue_message(e))
+                    issues.record(e, service="adb",
+                                  operation="list_autonomous_container_databases",
+                                  region=region, scope=avm.id)
                 avm_clusters.append(cluster)
-        except oci.exceptions.ServiceError as e:
-            if e.status not in (401, 403, 404):
-                log.warning("Failed to list AVM clusters in %s: %s", comp_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to list AVM clusters in %s: %s", comp_id, _issue_message(e))
+            issues.record(e, service="adb", operation="list_cloud_autonomous_vm_clusters",
+                          region=region, scope=comp_name)
 
         # Serverless ADB (flat list — filter client-side; SDK has no is_dedicated kwarg)
         try:
@@ -2185,16 +2432,19 @@ def collect_adb(db_client, network_client, compartment_ids: list,
                 db_obj = _adb_from_oci(
                     d, comp_id, comp_name, subnet_cache, network_client,
                     is_dedicated=False, container_id="", region=region,
+                    issues=issues, scan_region=region,
                 )
                 if include_metrics and mon_client:
                     db_obj.metrics = collect_metrics(
                         mon_client, comp_id, d.id,
                         namespace="oci_autonomous_database",
+                        region=region, issues=issues,
                     )
                 adb_serverless.append(db_obj)
-        except oci.exceptions.ServiceError as e:
-            if e.status not in (401, 403, 404):
-                log.warning("Failed to list serverless ADB in %s: %s", comp_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to list serverless ADB in %s: %s", comp_id, _issue_message(e))
+            issues.record(e, service="adb", operation="list_autonomous_databases",
+                          region=region, scope=comp_name)
 
     # Deduplicate by OCID — OCI may return the same resource for both the
     # tenancy root and the sub-compartment that actually owns it.
@@ -2212,7 +2462,7 @@ def collect_adb(db_client, network_client, compartment_ids: list,
 def collect_base_db(db_client, network_client, compartment_ids: list,
                     comp_name_map: dict, err_console, region: str = "N/A",
                     mon_client=None, include_metrics: bool = False,
-                    hide_terminated: bool = True) -> list:
+                    hide_terminated: bool = True, *, issues: ScanIssueLog) -> list:
     """Collect Base Database Systems with DB homes and databases."""
     systems: list[BaseDBSystem] = []
     subnet_cache: dict = {}
@@ -2225,10 +2475,21 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
         try:
             s = network_client.get_subnet(subnet_id).data
             info = SubnetInfo(name=_s(s.display_name), cidr_block=_s(s.cidr_block))
-        except oci.exceptions.ServiceError:
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to get subnet %s: %s", subnet_id, _issue_message(e))
+            issues.record(e, service="basedb", operation="get_subnet",
+                          region=region, scope=subnet_id)
             info = SubnetInfo()
         subnet_cache[subnet_id] = info
         return info
+
+    def _note(e, operation, scope):
+        """Record a failed per-system call; a 400 means the call is unsupported there."""
+        if isinstance(e, oci.exceptions.ServiceError) and e.status == 400:
+            log.debug("Skipping %s (unsupported for %s): %s", operation, scope, e.message)
+            return
+        log.debug("Failed %s for %s: %s", operation, scope, _issue_message(e))
+        issues.record(e, service="basedb", operation=operation, region=region, scope=scope)
 
     for comp_id in compartment_ids:
         try:
@@ -2236,10 +2497,10 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                 db_client.list_db_systems,
                 compartment_id=comp_id,
             )
-        except oci.exceptions.ServiceError as e:
-            if e.status in (401, 403, 404):
-                continue
-            log.warning("Failed to list DB systems in %s: %s", comp_id, e.message)
+        except OCI_CALL_ERRORS as e:
+            log.debug("Failed to list DB systems in %s: %s", comp_id, _issue_message(e))
+            issues.record(e, service="basedb", operation="list_db_systems",
+                          region=region, scope=comp_name_map.get(comp_id, comp_id))
             continue
 
         for s_data in resp.data:
@@ -2254,8 +2515,10 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         db_client.get_db_system(s_data.id).data,
                         "storage_volume_performance_mode", None
                     )
-                except oci.exceptions.ServiceError:
-                    pass
+                except OCI_CALL_ERRORS as e:
+                    log.debug("Failed to get DB system %s: %s", s_data.id, _issue_message(e))
+                    issues.record(e, service="basedb", operation="get_db_system",
+                                  region=region, scope=s_data.id)
 
             subnet = _get_subnet(getattr(s_data, "subnet_id", None))
             system = BaseDBSystem(
@@ -2287,7 +2550,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                 time_created=_format_date(s_data.time_created),
             )
             system.db_homes = _collect_db_homes_for(
-                db_client, comp_id, db_system_id=s_data.id
+                db_client, comp_id, db_system_id=s_data.id,
+                issues=issues, service="basedb", region=region,
             )
 
             # DB Nodes
@@ -2300,7 +2564,10 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                 try:
                     addr = network_client.get_private_ip(ip_id).data.ip_address
                     ip_cache[ip_id] = _s(addr)
-                except oci.exceptions.ServiceError:
+                except OCI_CALL_ERRORS as e:
+                    log.debug("Failed to get private IP %s: %s", ip_id, _issue_message(e))
+                    issues.record(e, service="basedb", operation="get_private_ip",
+                                  region=region, scope=ip_id)
                     ip_cache[ip_id] = "N/A"
                 return ip_cache[ip_id]
 
@@ -2321,9 +2588,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         backup_ip_address=_resolve_ip(getattr(n, "backup_ip_id", None)),
                         software_storage_gb=_s(getattr(n, "software_storage_size_in_gb", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list DB nodes for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_nodes", s_data.id)
 
             # Available patches (OS/GI/DB)
             try:
@@ -2341,9 +2607,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         available_actions=", ".join(avail) if avail else "N/A",
                         time_released=_format_date(getattr(p, "time_released", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list patches for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_system_patches", s_data.id)
 
             # Patch history
             try:
@@ -2361,9 +2626,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         time_started=_format_date(getattr(h, "time_started", None)),
                         time_ended=_format_date(getattr(h, "time_ended", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list patch history for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_system_patch_history_entries", s_data.id)
 
             # Available OS/GI upgrades
             try:
@@ -2377,9 +2641,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         os_version=_s(getattr(u, "os_version", None)),
                         gi_version=_s(getattr(u, "gi_version", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list upgrades for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_system_upgrades", s_data.id)
 
             # Upgrade history
             try:
@@ -2394,15 +2657,14 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
                         time_started=_format_date(getattr(uh, "time_started", None)),
                         time_ended=_format_date(getattr(uh, "time_ended", None)),
                     ))
-            except oci.exceptions.ServiceError as e:
-                if e.status not in (400, 401, 403, 404):
-                    log.warning("Failed to list upgrade history for %s: %s", s_data.id, e.message)
+            except OCI_CALL_ERRORS as e:  # scan-issue: ignore (400 = unsupported call; _note records the rest)
+                _note(e, "list_db_system_upgrade_history_entries", s_data.id)
 
             # 7-day usage metrics (optional)
             if include_metrics and mon_client:
                 system.metrics = collect_metrics(
                     mon_client, comp_id, s_data.id,
-                    namespace="oci_database",
+                    namespace="oci_database", region=region, issues=issues,
                 )
 
             systems.append(system)
@@ -2421,7 +2683,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
 
 def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str | None, console: Console, tenancy_name: str = "",
-                cost_map: dict | None = None, resource_cost_map: dict | None = None):
+                cost_map: dict | None = None, resource_cost_map: dict | None = None,
+                issues: "ScanIssueLog | None" = None):
     """Render all collected database types using Rich tables, panels, and trees."""
     fout = open(output_file, "w") if output_file else None
     try:
@@ -2433,6 +2696,9 @@ def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             f"[bold]Oracle Database Cloud Report[/bold]  —  {now}{tenancy_line}",
             style="bold blue", expand=True,
         ))
+
+        if issues is not None:
+            _render_issues_text(issues, target)
 
         # --- Exadata ---
         if infras:
@@ -2462,14 +2728,33 @@ def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             target.print("[dim]No Base Database systems found.[/dim]")
 
         # --- Cost Summary (only when --include-costs was used) ---
-        if cost_map or resource_cost_map:
+        costs_failed = _has_cost_issue(issues)
+        if cost_map or resource_cost_map or costs_failed:
             infra_map = _build_compartment_infra_map(
                 infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
             _render_cost_section_text(cost_map or {}, infra_map, target,
-                                      infras=infras, resource_cost_map=resource_cost_map or {})
+                                      infras=infras, resource_cost_map=resource_cost_map or {},
+                                      costs_unavailable=costs_failed)
     finally:
         if fout:
             fout.close()
+
+
+def _render_issues_text(issues: "ScanIssueLog", console: Console):
+    """Scan issues: grouped summary table (the full list is in JSON/XLSX/HTML)."""
+    console.print(Panel(f"[bold]{ISSUES_TITLE}[/bold]",
+                        style="bold red" if len(issues) else "bold green", expand=True))
+    if len(issues) == 0:
+        console.print(ISSUES_COMPLETE)
+        return
+    console.print(_issues_lead(issues))
+    tbl = Table(box=box.SIMPLE_HEAVY, show_header=True, header_style="bold magenta")
+    for h in ISSUE_SUMMARY_HEADERS:
+        tbl.add_column(h, justify="right" if h == "Count" else "left")
+    for r in issues.summary():
+        tbl.add_row(r["service"], r["operation"], r["status"], str(r["count"]),
+                    ", ".join(r["regions"]), r["example_scope"])
+    console.print(tbl)
 
 
 def _render_exascale_vault_text(vault: ExascaleStorageVault, console: Console):
@@ -2610,14 +2895,17 @@ def _build_infra_cost_rows(infra, resource_cost_map: dict) -> list[dict] | None:
 
 def _render_cost_section_text(cost_map: dict, infra_map: dict, console: Console,
                               infras: list | None = None,
-                              resource_cost_map: dict | None = None):
+                              resource_cost_map: dict | None = None,
+                              costs_unavailable: bool = False):
     """Render the standalone Cost Summary section for text (Rich) output."""
-    if not cost_map and not resource_cost_map:
+    if not cost_map and not resource_cost_map and not costs_unavailable:
         return
 
     console.print()
     console.print(Panel("[bold]Cost Summary[/bold]  —  OCI Usage API",
                         style="bold magenta", expand=True))
+    if costs_unavailable:
+        console.print(COST_UNAVAILABLE)
 
     # --- Per-infrastructure Exadata cost breakdown (resource OCID grouping) ---
     if resource_cost_map and infras:
@@ -3077,6 +3365,8 @@ def _render_vm_cluster_text(vm: VMCluster, console: Console):
         for u in vm.available_updates:
             update_parts.append(f"{u.update_type}: v{u.version} (released {u.time_released}) [{u.lifecycle_state}]")
         tbl.add_row("Available Updates", Text("\n".join(update_parts), style="bold yellow"))
+    elif vm.updates_unavailable:
+        tbl.add_row("Available Updates", Text(UPDATES_UNKNOWN, style="bold yellow"))
     else:
         tbl.add_row("Available Updates", Text("Up to date", style="bold green"))
 
@@ -3645,7 +3935,8 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
 
 def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str | None, tenancy_name: str = "", theme: str = "light",
-                cost_map: dict | None = None, resource_cost_map: dict | None = None):
+                cost_map: dict | None = None, resource_cost_map: dict | None = None,
+                issues: "ScanIssueLog | None" = None):
     buf = io.StringIO()
     _emit_html_header(buf, theme=theme)
 
@@ -3654,6 +3945,9 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
     if tenancy_name:
         buf.write(f'  <p class="report-tenancy">Tenancy: {html.escape(tenancy_name)}</p>\n')
     buf.write(f'  <p class="report-meta">Generated: {html.escape(now)}</p>\n')
+
+    if issues is not None:
+        _render_issues_html(issues, buf)
 
     # Collect distinct regions in insertion order
     seen_regions: dict = {}
@@ -3717,11 +4011,13 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
         script_date = datetime.fromtimestamp(script_mtime).strftime("%d-%b-%Y")
     except Exception:
         script_date = "N/A"
-    if cost_map or resource_cost_map:
+    costs_failed = _has_cost_issue(issues)
+    if cost_map or resource_cost_map or costs_failed:
         infra_map = _build_compartment_infra_map(
             infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
         _render_cost_section_html(cost_map or {}, infra_map, buf,
-                                  infras=infras, resource_cost_map=resource_cost_map or {})
+                                  infras=infras, resource_cost_map=resource_cost_map or {},
+                                  costs_unavailable=costs_failed)
 
     buf.write(
         f'  <div class="report-footer">\n'
@@ -3737,6 +4033,37 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             f.write(content)
     else:
         print(content)
+
+
+def _render_issues_html(issues: "ScanIssueLog", buf: io.StringIO):
+    """Scan issues section: grouped summary table plus the full list in a closed <details>."""
+    esc = html.escape
+    buf.write(f'  <div class="section" id="scan-issues"><h2>{ISSUES_TITLE}</h2>\n')
+    if len(issues) == 0:
+        buf.write(f'    <p>{esc(ISSUES_COMPLETE)}</p>\n')
+        buf.write('  </div>\n')
+        return
+    buf.write(f'    <p>{esc(_issues_lead(issues))}</p>\n')
+    buf.write('    <table>\n      <tr>'
+              + "".join(f'<td class="label">{esc(h)}</td>' for h in ISSUE_SUMMARY_HEADERS)
+              + '</tr>\n')
+    for r in issues.summary():
+        buf.write('      <tr>'
+                  f'<td>{esc(r["service"])}</td><td>{esc(r["operation"])}</td>'
+                  f'<td>{esc(r["status"])}</td><td>{esc(str(r["count"]))}</td>'
+                  f'<td>{esc(", ".join(r["regions"]))}</td><td>{esc(r["example_scope"])}</td>'
+                  '</tr>\n')
+    buf.write('    </table>\n')
+    buf.write(f'    <details><summary>All {len(issues)} failed call(s)</summary>\n    <table>\n'
+              '      <tr>'
+              + "".join(f'<td class="label">{esc(h)}</td>' for h in ISSUE_ITEM_HEADERS)
+              + '</tr>\n')
+    for i in issues.items():
+        buf.write('      <tr>'
+                  f'<td>{esc(i.service)}</td><td>{esc(i.operation)}</td><td>{esc(i.region)}</td>'
+                  f'<td>{esc(i.scope)}</td><td>{esc(i.status)}</td><td>{esc(i.message)}</td>'
+                  '</tr>\n')
+    buf.write('    </table>\n    </details>\n  </div>\n')
 
 
 def _render_metrics_html(m: ResourceMetrics, buf: io.StringIO,
@@ -3769,13 +4096,16 @@ def _render_metrics_html(m: ResourceMetrics, buf: io.StringIO,
 
 def _render_cost_section_html(cost_map: dict, infra_map: dict, buf: io.StringIO,
                               infras: list | None = None,
-                              resource_cost_map: dict | None = None):
+                              resource_cost_map: dict | None = None,
+                              costs_unavailable: bool = False):
     """Emit the Cost Summary section for HTML output."""
-    if not cost_map and not resource_cost_map:
+    if not cost_map and not resource_cost_map and not costs_unavailable:
         return
 
     buf.write('<section id="cost-summary" class="report-section">\n')
     buf.write('<h2 class="section-heading">Cost Summary</h2>\n')
+    if costs_unavailable:
+        buf.write(f'<p class="cost-unavailable">{html.escape(COST_UNAVAILABLE)}</p>\n')
 
     # --- Per-infrastructure Exadata breakdown ---
     if resource_cost_map and infras:
@@ -4019,6 +4349,9 @@ def _render_vm_cluster_html(vm: VMCluster, buf: io.StringIO):
             )
         buf.write(f'          <tr><td class="label">Available Updates</td>'
                   f'<td class="state-other">{"<br>".join(update_parts)}</td></tr>\n')
+    elif vm.updates_unavailable:
+        buf.write(f'          <tr><td class="label">Available Updates</td>'
+                  f'<td class="state-other">{html.escape(UPDATES_UNKNOWN)}</td></tr>\n')
     else:
         buf.write(f'          <tr><td class="label">Available Updates</td>'
                   f'<td class="state-available">Up to date</td></tr>\n')
@@ -4733,12 +5066,16 @@ def _json_serializer(obj):
 
 
 def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str | None, tenancy_name: str = ""):
+                output_file: str | None, tenancy_name: str = "",
+                issues: "ScanIssueLog | None" = None):
     payload = {
         "tenancy": tenancy_name or None,
         "generated": datetime.now().strftime("%d-%b-%Y %H:%M:%S"),
         "data": [asdict(i) for i in infras],
     }
+    if issues is not None:
+        payload["scan_complete"] = len(issues) == 0
+        payload["scan_issues"] = [asdict(i) for i in issues.items()]
     content = json.dumps(payload, indent=2, default=_json_serializer)
     if output_file:
         with open(output_file, "w", encoding="utf-8") as f:
@@ -4752,7 +5089,7 @@ def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
 
 def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str, tenancy_name: str = "", cost_map: dict | None = None,
-                resource_cost_map: dict | None = None):
+                resource_cost_map: dict | None = None, issues: "ScanIssueLog | None" = None):
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Font, PatternFill, Alignment
@@ -5573,12 +5910,13 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
     CLR_COSTS_HDR = "7C3AED"
     CLR_COSTS_ALT = "F5F3FF"
 
-    if cost_map:
+    costs_failed = _has_cost_issue(issues)
+    if cost_map or costs_failed:
         infra_map = _build_compartment_infra_map(
             infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
         all_cost_rows = []
         currency_label = "USD"
-        for comp_id, entries in cost_map.items():
+        for comp_id, entries in (cost_map or {}).items():
             if not entries:
                 continue
             currency_label = entries[0].currency
@@ -5591,9 +5929,13 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
                     e.cost_daily, e.cost_30d,
                 ])
 
-        if all_cost_rows:
+        if all_cost_rows or costs_failed:
             ws_cost = wb.create_sheet("Costs")
             setup_sheet(ws_cost)
+            # With a cost failure the note takes row 1 and the header moves to row 2.
+            hdr_row = 2 if costs_failed else 1
+            if costs_failed:
+                ws_cost.cell(row=1, column=1, value=COST_UNAVAILABLE).font = Font(bold=True, color="DC2626")
             cost_headers = [
                 "Compartment", "Infrastructures", "Service",
                 "SKU Part #", "SKU Name",
@@ -5601,19 +5943,39 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             ]
             cost_widths = [28, 40, 18, 16, 44, 16, 16]
             for col, h in enumerate(cost_headers, 1):
-                c = ws_cost.cell(row=1, column=col, value=h)
+                c = ws_cost.cell(row=hdr_row, column=col, value=h)
                 c.fill = PatternFill(fill_type="solid", fgColor=CLR_COSTS_HDR)
                 c.font = Font(bold=True, color="FFFFFF")
                 c.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
             set_col_widths(ws_cost, cost_widths)
-            ws_cost.row_dimensions[1].height = 30
-            ws_cost.freeze_panes = "A2"
+            ws_cost.row_dimensions[hdr_row].height = 30
+            ws_cost.freeze_panes = f"A{hdr_row + 1}"
 
-            for i, row_vals in enumerate(all_cost_rows, 2):
+            for i, row_vals in enumerate(all_cost_rows, hdr_row + 1):
                 alt = CLR_COSTS_ALT if (i % 2 == 0) else None
                 for col, v in enumerate(row_vals, 1):
                     data_cell(ws_cost, i, col, v, fill_hex=alt)
-            ws_cost.auto_filter.ref = ws_cost.dimensions
+            ws_cost.auto_filter.ref = (f"A{hdr_row}:{get_column_letter(len(cost_headers))}"
+                                       f"{hdr_row + len(all_cost_rows)}")
+
+    # ==========================================================================
+    # Last sheet — Scan Issues (only when the caller passes a log)
+    # ==========================================================================
+    if issues is not None:
+        ws_iss = wb.create_sheet("Scan Issues")
+        if len(issues) == 0:
+            ws_iss.cell(row=1, column=1, value=ISSUES_COMPLETE)
+            ws_iss.column_dimensions["A"].width = 50
+        else:
+            setup_sheet(ws_iss)
+            for col, h in enumerate(ISSUE_ITEM_HEADERS, 1):
+                hdr_cell(ws_iss, 1, col, h)
+            set_col_widths(ws_iss, [14, 36, 18, 44, 10, 80])
+            for r, item in enumerate(issues.items(), 2):
+                for col, v in enumerate([item.service, item.operation, item.region,
+                                         item.scope, item.status, item.message], 1):
+                    data_cell(ws_iss, r, col, v)
+            ws_iss.auto_filter.ref = ws_iss.dimensions
 
     wb.save(output_file)
 
@@ -5622,7 +5984,8 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
 # ---------------------------------------------------------------------------
 
 def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-               output_file: str, tenancy_name: str = ""):
+               output_file: str, tenancy_name: str = "",
+               issues: "ScanIssueLog | None" = None):
     """Render report as a PDF file using fpdf2."""
     try:
         from fpdf import FPDF, TextStyle
@@ -6159,6 +6522,22 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
 
     # TOC is appended after all content (page numbers known at that point)
 
+    if issues is not None:
+        _h1(pdf, ISSUES_TITLE)
+        pdf.set_font(_FONT, "", 9)
+        pdf.set_text_color(*C_TEXT)
+        if len(issues) == 0:
+            pdf.cell(0, 6, ISSUES_COMPLETE, new_x="LMARGIN", new_y="NEXT")
+        else:
+            pdf.cell(0, 6, _issues_lead(issues), new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(2)
+            _data_table(pdf, ISSUE_SUMMARY_HEADERS,
+                        [[r["service"], r["operation"], r["status"], r["count"],
+                          ", ".join(r["regions"]), r["example_scope"]]
+                         for r in issues.summary()],
+                        [20, 44, 14, 12, 34, 56])
+        pdf.ln(4)
+
     # Deployment overview (infra summary table)
     if infras:
         _h1(pdf, "Deployment Overview")
@@ -6263,9 +6642,12 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
     # Rich console on stderr for progress/status messages
     err_console = Console(stderr=True, theme=THEME, quiet=quiet)
 
+    issues = ScanIssueLog()
+
     # Build OCI clients
     try:
-        oci_config, oci_signer, db_client, net_client, id_client, dns_client, tmc_client, mon_client, usage_client = build_oci_clients(profile, auth)
+        (oci_config, oci_signer, db_client, net_client, id_client, dns_client, tmc_client,
+         mon_client, usage_client, region_subscriptions) = build_oci_clients(profile, auth, issues=issues)
     except Exception as e:
         err_console.print(f"[bold red]Error:[/bold red] Failed to initialize OCI clients: {e}")
         sys.exit(1)
@@ -6278,14 +6660,14 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
     if tenancy_id:
         try:
             tenancy_name = id_client.get_tenancy(tenancy_id).data.name or ""
-        except Exception:
-            pass
+        except OCI_CALL_ERRORS as e:
+            issues.record(e, service="discovery", operation="get_tenancy",
+                          region="global", scope="tenancy")
 
-    # Discover which regions to scan
-    try:
-        subs = id_client.list_region_subscriptions(tenancy_id).data
-        all_regions = [s.region_name for s in subs]
-    except oci.exceptions.ServiceError:
+    # Discover which regions to scan (subscriptions were fetched, or recorded as failed, by build_oci_clients)
+    if region_subscriptions is not None:
+        all_regions = [s.region_name for s in region_subscriptions]
+    else:
         all_regions = [oci_config.get("region", "")]
     if region_filter:
         all_regions = [region_filter]
@@ -6300,19 +6682,25 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         # Single Exadata infrastructure mode — use current region clients
         err_console.print(f"Fetching infrastructure [bold]{ocid}[/bold]…")
         try:
-            resp = db_client.get_cloud_exadata_infrastructure(ocid)
-            comp_id = resp.data.compartment_id
+            comp_id = db_client.get_cloud_exadata_infrastructure(ocid).data.compartment_id
+        except OCI_CALL_ERRORS as e:
+            err_console.print(f"[bold red]Error:[/bold red] {_issue_message(e)}")
+            issues.record(e, service="exadata", operation="get_cloud_exadata_infrastructure",
+                          region=oci_config.get("region", "N/A"), scope=ocid)
+        else:  # collect_infrastructure records its own failed calls
+            ocid_region = oci_config.get("region", "N/A")
             collector = ExadataCollector(db_client, net_client, id_client,
                                          dns_client=dns_client, tmc_client=tmc_client,
                                          mon_client=mon_client, skip_db_info=nodbinfo,
                                          include_metrics=include_metrics,
-                                         hide_terminated=not show_terminated)
-            infra = collector.collect_infrastructure(ocid, comp_id,
-                                                     region=oci_config.get("region", "N/A"))
-            infras.append(infra)
-        except oci.exceptions.ServiceError as e:
-            err_console.print(f"[bold red]Error:[/bold red] {e.message}")
-            sys.exit(1)
+                                         hide_terminated=not show_terminated,
+                                         issues=issues, region=ocid_region)
+            try:
+                infras.append(collector.collect_infrastructure(ocid, comp_id, region=ocid_region))
+            except OCI_CALL_ERRORS as e:  # its unguarded re-fetch; same issue label as _collect_all, OCI errors only (no bare Exception here)
+                log.debug("Failed to collect infra %s: %s", ocid, _issue_message(e))
+                issues.record(e, service="exadata", operation="collect_infrastructure",
+                              region=ocid_region, scope=ocid)
     else:
         # Compartments are global; discover once using home-region identity client
         if compartment and not compartment.startswith("ocid1."):
@@ -6329,8 +6717,8 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                         access_level="ACCESSIBLE",
                         lifecycle_state="ACTIVE",
                     ).data
-                except oci.exceptions.ServiceError as e:
-                    err_console.print(f"[bold red]Error resolving compartment name:[/bold red] {e.message}")
+                except OCI_CALL_ERRORS as e:
+                    err_console.print(f"[bold red]Error resolving compartment name:[/bold red] {_issue_message(e)}")
                     sys.exit(1)
             matches = [c for c in all_comps if c.name.lower() == compartment.lower()]
             if len(matches) == 0:
@@ -6347,13 +6735,15 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             compartment = matches[0].id
             err_console.print(f"  Resolved to [bold]{compartment}[/bold]")
         if compartment:
-            compartment_ids, comp_name_map = discover_compartments(id_client, compartment, err_console)
+            compartment_ids, comp_name_map = discover_compartments(id_client, compartment, err_console,
+                                                                 issues=issues)
         else:
             if not tenancy_id:
                 err_console.print("[bold red]Error:[/bold red] Cannot determine tenancy OCID.")
                 sys.exit(1)
             err_console.print(f"Scanning tenancy [bold]{tenancy_id}[/bold]…")
-            compartment_ids, comp_name_map = discover_compartments(id_client, tenancy_id, err_console)
+            compartment_ids, comp_name_map = discover_compartments(id_client, tenancy_id, err_console,
+                                                                 issues=issues)
 
         regions_label = region_filter or f"{len(all_regions)} region(s)"
         err_console.print(f"Scanning [bold]{regions_label}[/bold]…")
@@ -6366,24 +6756,28 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                                          dns_client=r_dns, tmc_client=r_tmc, mon_client=r_mon,
                                          skip_db_info=nodbinfo, include_metrics=include_metrics,
                                          hide_terminated=hide_terminated,
-                                         comp_name_map=comp_name_map)
+                                         comp_name_map=comp_name_map,
+                                         issues=issues, region=region)
 
             if db_type in ("all", "exadata"):
                 infra_refs = discover_infrastructures(r_db, compartment_ids, err_console,
-                                                      hide_terminated=hide_terminated)
+                                                      hide_terminated=hide_terminated,
+                                                      issues=issues, region=region,
+                                                      comp_name_map=comp_name_map)
                 infras.extend(_collect_all(collector, infra_refs, err_console,
-                                           region=region))
+                                           region=region, issues=issues))
 
             if db_type in ("all", "exascale"):
                 exascale_vaults.extend(
                     collect_exascale(r_db, r_net, compartment_ids, comp_name_map, err_console,
-                                     region=region, hide_terminated=hide_terminated))
+                                     region=region, hide_terminated=hide_terminated,
+                                     issues=issues))
 
             if db_type in ("all", "adb"):
                 avms, serverless = collect_adb(r_db, r_net, compartment_ids, comp_name_map,
                                                err_console, region=region,
                                                mon_client=r_mon, include_metrics=include_metrics,
-                                               hide_terminated=hide_terminated)
+                                               hide_terminated=hide_terminated, issues=issues)
                 avm_clusters.extend(avms)
                 adb_serverless.extend(serverless)
 
@@ -6392,11 +6786,15 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                     collect_base_db(r_db, r_net, compartment_ids, comp_name_map, err_console,
                                     region=region,
                                     mon_client=r_mon, include_metrics=include_metrics,
-                                    hide_terminated=hide_terminated))
+                                    hide_terminated=hide_terminated, issues=issues))
 
-    if not any([infras, exascale_vaults, avm_clusters, adb_serverless, base_systems]):
+    total = (len(infras) + len(exascale_vaults) + len(avm_clusters) +
+             len(adb_serverless) + len(base_systems))
+    if total == 0:
         err_console.print("[yellow]No database resources found.[/yellow]")
-        sys.exit(0)
+        if len(issues) == 0:
+            sys.exit(0)
+        # Issues exist: fall through so the report carries the Scan issues section (exit 4).
 
     # Auto-generate output filename for file-based formats when --output is not given
     fmt_extensions = {"html": ".html", "csv": ".csv", "json": ".json", "xlsx": ".xlsx", "pdf": ".pdf"}
@@ -6430,21 +6828,23 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             try:
                 with err_console.status("[bold cyan]Fetching DB cost data from OCI Usage API…", spinner="dots"):
                     _cmap = comp_name_map if "comp_name_map" in dir() else {}
-                    cost_map = collect_costs(usage_client, tenancy_id, comp_name_map=_cmap)
-                    resource_cost_map = collect_resource_costs(usage_client, tenancy_id)
+                    cost_map = collect_costs(usage_client, tenancy_id, comp_name_map=_cmap,
+                                             issues=issues)
+                    resource_cost_map = collect_resource_costs(usage_client, tenancy_id,
+                                                               issues=issues)
                 total_skus = sum(len(v) for v in cost_map.values())
                 err_console.print(
                     f"  Cost data: [bold]{total_skus}[/bold] SKU entries across "
                     f"{len(cost_map)} compartment(s), "
                     f"{len(resource_cost_map)} resource(s)"
                 )
-            except Exception as e:
+            except Exception as e:  # the one boundary: records, so an OCI status is kept
                 err_console.print(f"[yellow]Warning:[/yellow] Cost data unavailable: {e}")
+                issues.record(e, service="costs", operation="cost aggregation",
+                              region="global", scope="tenancy")
                 cost_map = {}
                 resource_cost_map = {}
 
-    total = (len(infras) + len(exascale_vaults) + len(avm_clusters) +
-             len(adb_serverless) + len(base_systems))
     err_console.print(f"Collected [bold]{total}[/bold] resource(s). Rendering {fmt} output…")
 
     # Render
@@ -6452,23 +6852,24 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         out_console = Console(theme=THEME) if not output_file else None
         render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                     output_file, out_console or Console(theme=THEME), tenancy_name=tenancy_name,
-                    cost_map=cost_map, resource_cost_map=resource_cost_map)
+                    cost_map=cost_map, resource_cost_map=resource_cost_map, issues=issues)
     elif fmt == "html":
         render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                     tenancy_name=tenancy_name, theme=html_theme, cost_map=cost_map,
-                    resource_cost_map=resource_cost_map)
+                    resource_cost_map=resource_cost_map, issues=issues)
     elif fmt == "csv":
         render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                    tenancy_name=tenancy_name)
     elif fmt == "json":
         render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name)
+                    tenancy_name=tenancy_name, issues=issues)
     elif fmt == "xlsx":
         render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name, cost_map=cost_map, resource_cost_map=resource_cost_map)
+                    tenancy_name=tenancy_name, cost_map=cost_map, resource_cost_map=resource_cost_map,
+                    issues=issues)
     elif fmt == "pdf":
         render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                   tenancy_name=tenancy_name)
+                   tenancy_name=tenancy_name, issues=issues)
 
     if output_file:
         abs_path = os.path.abspath(output_file)
@@ -6476,9 +6877,15 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
     else:
         err_console.print("[green]Done.[/green]")
 
+    if len(issues) > 0:
+        # Always shown: --quiet must not hide a partial failure (CSV has no issues section).
+        print_issue_summary(Console(stderr=True, theme=THEME), issues, fmt, output_file)
+    sys.exit(exit_code_for(issues, total))
+
 
 def _collect_all(collector: ExadataCollector, infra_refs: list[tuple[str, str]],
-                 console: Console, region: str = "N/A") -> list[ExadataInfrastructure]:
+                 console: Console, region: str = "N/A", *,
+                 issues: ScanIssueLog) -> list[ExadataInfrastructure]:
     """Collect full details for a list of (infra_id, compartment_id) pairs."""
     infras: list[ExadataInfrastructure] = []
     if not infra_refs:
@@ -6503,7 +6910,9 @@ def _collect_all(collector: ExadataCollector, infra_refs: list[tuple[str, str]],
                 try:
                     infras.append(future.result())
                 except Exception as exc:
-                    log.warning("Failed to collect infra %s: %s", iid, exc)
+                    log.debug("Failed to collect infra %s: %s", iid, exc)
+                    issues.record(exc, service="exadata", operation="collect_infrastructure",
+                                  region=region, scope=iid)
                 progress.advance(task)
 
     return infras

@@ -8,6 +8,14 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.fixture(autouse=True)
+def no_sdk_retry(monkeypatch):
+    """Disable the SDK's retry backoff: list_call_get_all_results wraps every call in
+    oci.retry.DEFAULT_RETRY_STRATEGY, which sleeps for minutes on fake timeouts and 5xx."""
+    import oci
+    monkeypatch.setattr(oci.retry, "DEFAULT_RETRY_STRATEGY", oci.retry.NoneRetryStrategy())
+
+
 @pytest.fixture(scope="session")
 def dbx():
     """The loaded ora-dbxchecker.py module (hyphenated name, so not importable normally)."""

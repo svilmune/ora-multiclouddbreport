@@ -218,6 +218,7 @@
               "lifecycle_state": "AVAILABLE"
             }
           ],
+          "updates_unavailable": false,
           "metrics": null
         },
         {
@@ -375,6 +376,7 @@
             }
           ],
           "available_updates": [],
+          "updates_unavailable": false,
           "metrics": {
             "avg_cpu_pct": 42.5,
             "max_cpu_pct": 88.0,
