@@ -237,6 +237,28 @@ When `--include-metrics` is passed the tool queries OCI Monitoring for the last 
 - The flag adds latency proportional to the number of resources found (several API calls per resource).
 - Requires `Allow group <group> to read metrics in tenancy` or an equivalent compartment-scoped policy.
 
+## Development
+
+Create the virtual environment and install the dev dependencies (Python 3.14):
+
+```bash
+/opt/homebrew/bin/python3.14 -m venv ~/.venvs/ora-multiclouddbreport
+~/.venvs/ora-multiclouddbreport/bin/python -m pip install -q -r requirements-dev.txt
+```
+
+Run the tests:
+
+```bash
+~/.venvs/ora-multiclouddbreport/bin/python -m pytest -q
+```
+
+Per-clone setup (enables the pre-commit secret scan and ignores file-mode noise on OneDrive):
+
+```bash
+git config core.hooksPath .githooks
+git config core.fileMode false
+```
+
 ## License
 
 This project is licensed under the MIT License.

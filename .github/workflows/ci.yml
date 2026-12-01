@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt ruff
+      - name: Compile check
+        run: python -m py_compile ora-dbxchecker.py
+      - name: Tests
+        run: python -m pytest -q
+      - name: Secret scan
+        run: python scripts/check_secrets.py --all
+      - name: Lint
+        run: ruff check --select E9,F63,F7,F82 ora-dbxchecker.py tests
