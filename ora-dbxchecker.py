@@ -704,6 +704,23 @@ def exit_code_for(issues: ScanIssueLog, resource_count: int) -> int:
     return 3 if resource_count > 0 else 4
 
 
+ISSUES_TITLE = "Scan issues"
+ISSUES_COMPLETE = "Scan complete: no access or API errors."
+UPDATES_UNKNOWN = "Unknown (update lookup failed; see Scan issues)"
+COST_UNAVAILABLE = "Cost data unavailable; see Scan issues."
+ISSUE_SUMMARY_HEADERS = ["Service", "Operation", "Status", "Count", "Regions", "Example scope"]
+ISSUE_ITEM_HEADERS = ["Service", "Operation", "Region", "Scope", "Status", "Message"]
+
+
+def _issues_lead(issues: "ScanIssueLog") -> str:
+    return (f"This report is incomplete: {len(issues)} OCI call(s) failed. "
+            "Data from the scopes below is missing.")
+
+
+def _has_cost_issue(issues: "ScanIssueLog | None") -> bool:
+    return issues is not None and any(i.service == "costs" for i in issues.items())
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -2633,7 +2650,8 @@ def collect_base_db(db_client, network_client, compartment_ids: list,
 
 def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str | None, console: Console, tenancy_name: str = "",
-                cost_map: dict | None = None, resource_cost_map: dict | None = None):
+                cost_map: dict | None = None, resource_cost_map: dict | None = None,
+                issues: "ScanIssueLog | None" = None):
     """Render all collected database types using Rich tables, panels, and trees."""
     fout = open(output_file, "w") if output_file else None
     try:
@@ -2645,6 +2663,9 @@ def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             f"[bold]Oracle Database Cloud Report[/bold]  —  {now}{tenancy_line}",
             style="bold blue", expand=True,
         ))
+
+        if issues is not None:
+            _render_issues_text(issues, target)
 
         # --- Exadata ---
         if infras:
@@ -2674,14 +2695,33 @@ def render_text(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             target.print("[dim]No Base Database systems found.[/dim]")
 
         # --- Cost Summary (only when --include-costs was used) ---
-        if cost_map or resource_cost_map:
+        costs_failed = _has_cost_issue(issues)
+        if cost_map or resource_cost_map or costs_failed:
             infra_map = _build_compartment_infra_map(
                 infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
             _render_cost_section_text(cost_map or {}, infra_map, target,
-                                      infras=infras, resource_cost_map=resource_cost_map or {})
+                                      infras=infras, resource_cost_map=resource_cost_map or {},
+                                      costs_unavailable=costs_failed)
     finally:
         if fout:
             fout.close()
+
+
+def _render_issues_text(issues: "ScanIssueLog", console: Console):
+    """Scan issues: grouped summary table (the full list is in JSON/XLSX/HTML)."""
+    console.print(Panel(f"[bold]{ISSUES_TITLE}[/bold]",
+                        style="bold red" if len(issues) else "bold green", expand=True))
+    if len(issues) == 0:
+        console.print(ISSUES_COMPLETE)
+        return
+    console.print(_issues_lead(issues))
+    tbl = Table(box=box.SIMPLE_HEAVY, show_header=True, header_style="bold magenta")
+    for h in ISSUE_SUMMARY_HEADERS:
+        tbl.add_column(h, justify="right" if h == "Count" else "left")
+    for r in issues.summary():
+        tbl.add_row(r["service"], r["operation"], r["status"], str(r["count"]),
+                    ", ".join(r["regions"]), r["example_scope"])
+    console.print(tbl)
 
 
 def _render_exascale_vault_text(vault: ExascaleStorageVault, console: Console):
@@ -2822,14 +2862,17 @@ def _build_infra_cost_rows(infra, resource_cost_map: dict) -> list[dict] | None:
 
 def _render_cost_section_text(cost_map: dict, infra_map: dict, console: Console,
                               infras: list | None = None,
-                              resource_cost_map: dict | None = None):
+                              resource_cost_map: dict | None = None,
+                              costs_unavailable: bool = False):
     """Render the standalone Cost Summary section for text (Rich) output."""
-    if not cost_map and not resource_cost_map:
+    if not cost_map and not resource_cost_map and not costs_unavailable:
         return
 
     console.print()
     console.print(Panel("[bold]Cost Summary[/bold]  —  OCI Usage API",
                         style="bold magenta", expand=True))
+    if costs_unavailable:
+        console.print(COST_UNAVAILABLE)
 
     # --- Per-infrastructure Exadata cost breakdown (resource OCID grouping) ---
     if resource_cost_map and infras:
@@ -3289,6 +3332,8 @@ def _render_vm_cluster_text(vm: VMCluster, console: Console):
         for u in vm.available_updates:
             update_parts.append(f"{u.update_type}: v{u.version} (released {u.time_released}) [{u.lifecycle_state}]")
         tbl.add_row("Available Updates", Text("\n".join(update_parts), style="bold yellow"))
+    elif vm.updates_unavailable:
+        tbl.add_row("Available Updates", Text(UPDATES_UNKNOWN, style="bold yellow"))
     else:
         tbl.add_row("Available Updates", Text("Up to date", style="bold green"))
 
@@ -3857,7 +3902,8 @@ def _render_base_db_html(base_systems: list, buf: io.StringIO):
 
 def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str | None, tenancy_name: str = "", theme: str = "light",
-                cost_map: dict | None = None, resource_cost_map: dict | None = None):
+                cost_map: dict | None = None, resource_cost_map: dict | None = None,
+                issues: "ScanIssueLog | None" = None):
     buf = io.StringIO()
     _emit_html_header(buf, theme=theme)
 
@@ -3866,6 +3912,9 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
     if tenancy_name:
         buf.write(f'  <p class="report-tenancy">Tenancy: {html.escape(tenancy_name)}</p>\n')
     buf.write(f'  <p class="report-meta">Generated: {html.escape(now)}</p>\n')
+
+    if issues is not None:
+        _render_issues_html(issues, buf)
 
     # Collect distinct regions in insertion order
     seen_regions: dict = {}
@@ -3929,11 +3978,13 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
         script_date = datetime.fromtimestamp(script_mtime).strftime("%d-%b-%Y")
     except Exception:
         script_date = "N/A"
-    if cost_map or resource_cost_map:
+    costs_failed = _has_cost_issue(issues)
+    if cost_map or resource_cost_map or costs_failed:
         infra_map = _build_compartment_infra_map(
             infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
         _render_cost_section_html(cost_map or {}, infra_map, buf,
-                                  infras=infras, resource_cost_map=resource_cost_map or {})
+                                  infras=infras, resource_cost_map=resource_cost_map or {},
+                                  costs_unavailable=costs_failed)
 
     buf.write(
         f'  <div class="report-footer">\n'
@@ -3949,6 +4000,37 @@ def render_html(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             f.write(content)
     else:
         print(content)
+
+
+def _render_issues_html(issues: "ScanIssueLog", buf: io.StringIO):
+    """Scan issues section: grouped summary table plus the full list in a closed <details>."""
+    esc = html.escape
+    buf.write(f'  <div class="section" id="scan-issues"><h2>{ISSUES_TITLE}</h2>\n')
+    if len(issues) == 0:
+        buf.write(f'    <p>{esc(ISSUES_COMPLETE)}</p>\n')
+        buf.write('  </div>\n')
+        return
+    buf.write(f'    <p>{esc(_issues_lead(issues))}</p>\n')
+    buf.write('    <table>\n      <tr>'
+              + "".join(f'<td class="label">{esc(h)}</td>' for h in ISSUE_SUMMARY_HEADERS)
+              + '</tr>\n')
+    for r in issues.summary():
+        buf.write('      <tr>'
+                  f'<td>{esc(r["service"])}</td><td>{esc(r["operation"])}</td>'
+                  f'<td>{esc(r["status"])}</td><td>{esc(str(r["count"]))}</td>'
+                  f'<td>{esc(", ".join(r["regions"]))}</td><td>{esc(r["example_scope"])}</td>'
+                  '</tr>\n')
+    buf.write('    </table>\n')
+    buf.write(f'    <details><summary>All {len(issues)} failed call(s)</summary>\n    <table>\n'
+              '      <tr>'
+              + "".join(f'<td class="label">{esc(h)}</td>' for h in ISSUE_ITEM_HEADERS)
+              + '</tr>\n')
+    for i in issues.items():
+        buf.write('      <tr>'
+                  f'<td>{esc(i.service)}</td><td>{esc(i.operation)}</td><td>{esc(i.region)}</td>'
+                  f'<td>{esc(i.scope)}</td><td>{esc(i.status)}</td><td>{esc(i.message)}</td>'
+                  '</tr>\n')
+    buf.write('    </table>\n    </details>\n  </div>\n')
 
 
 def _render_metrics_html(m: ResourceMetrics, buf: io.StringIO,
@@ -3981,13 +4063,16 @@ def _render_metrics_html(m: ResourceMetrics, buf: io.StringIO,
 
 def _render_cost_section_html(cost_map: dict, infra_map: dict, buf: io.StringIO,
                               infras: list | None = None,
-                              resource_cost_map: dict | None = None):
+                              resource_cost_map: dict | None = None,
+                              costs_unavailable: bool = False):
     """Emit the Cost Summary section for HTML output."""
-    if not cost_map and not resource_cost_map:
+    if not cost_map and not resource_cost_map and not costs_unavailable:
         return
 
     buf.write('<section id="cost-summary" class="report-section">\n')
     buf.write('<h2 class="section-heading">Cost Summary</h2>\n')
+    if costs_unavailable:
+        buf.write(f'<p class="cost-unavailable">{html.escape(COST_UNAVAILABLE)}</p>\n')
 
     # --- Per-infrastructure Exadata breakdown ---
     if resource_cost_map and infras:
@@ -4231,6 +4316,9 @@ def _render_vm_cluster_html(vm: VMCluster, buf: io.StringIO):
             )
         buf.write(f'          <tr><td class="label">Available Updates</td>'
                   f'<td class="state-other">{"<br>".join(update_parts)}</td></tr>\n')
+    elif vm.updates_unavailable:
+        buf.write(f'          <tr><td class="label">Available Updates</td>'
+                  f'<td class="state-other">{html.escape(UPDATES_UNKNOWN)}</td></tr>\n')
     else:
         buf.write(f'          <tr><td class="label">Available Updates</td>'
                   f'<td class="state-available">Up to date</td></tr>\n')
@@ -4945,12 +5033,16 @@ def _json_serializer(obj):
 
 
 def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-                output_file: str | None, tenancy_name: str = ""):
+                output_file: str | None, tenancy_name: str = "",
+                issues: "ScanIssueLog | None" = None):
     payload = {
         "tenancy": tenancy_name or None,
         "generated": datetime.now().strftime("%d-%b-%Y %H:%M:%S"),
         "data": [asdict(i) for i in infras],
     }
+    if issues is not None:
+        payload["scan_complete"] = len(issues) == 0
+        payload["scan_issues"] = [asdict(i) for i in issues.items()]
     content = json.dumps(payload, indent=2, default=_json_serializer)
     if output_file:
         with open(output_file, "w", encoding="utf-8") as f:
@@ -4964,7 +5056,7 @@ def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
 
 def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str, tenancy_name: str = "", cost_map: dict | None = None,
-                resource_cost_map: dict | None = None):
+                resource_cost_map: dict | None = None, issues: "ScanIssueLog | None" = None):
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Font, PatternFill, Alignment
@@ -5785,12 +5877,13 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
     CLR_COSTS_HDR = "7C3AED"
     CLR_COSTS_ALT = "F5F3FF"
 
-    if cost_map:
+    costs_failed = _has_cost_issue(issues)
+    if cost_map or costs_failed:
         infra_map = _build_compartment_infra_map(
             infras, exascale_vaults, avm_clusters, adb_serverless, base_systems)
         all_cost_rows = []
         currency_label = "USD"
-        for comp_id, entries in cost_map.items():
+        for comp_id, entries in (cost_map or {}).items():
             if not entries:
                 continue
             currency_label = entries[0].currency
@@ -5803,9 +5896,13 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
                     e.cost_daily, e.cost_30d,
                 ])
 
-        if all_cost_rows:
+        if all_cost_rows or costs_failed:
             ws_cost = wb.create_sheet("Costs")
             setup_sheet(ws_cost)
+            # With a cost failure the note takes row 1 and the header moves to row 2.
+            hdr_row = 2 if costs_failed else 1
+            if costs_failed:
+                ws_cost.cell(row=1, column=1, value=COST_UNAVAILABLE).font = Font(bold=True, color="DC2626")
             cost_headers = [
                 "Compartment", "Infrastructures", "Service",
                 "SKU Part #", "SKU Name",
@@ -5813,19 +5910,39 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
             ]
             cost_widths = [28, 40, 18, 16, 44, 16, 16]
             for col, h in enumerate(cost_headers, 1):
-                c = ws_cost.cell(row=1, column=col, value=h)
+                c = ws_cost.cell(row=hdr_row, column=col, value=h)
                 c.fill = PatternFill(fill_type="solid", fgColor=CLR_COSTS_HDR)
                 c.font = Font(bold=True, color="FFFFFF")
                 c.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
             set_col_widths(ws_cost, cost_widths)
             ws_cost.row_dimensions[1].height = 30
-            ws_cost.freeze_panes = "A2"
+            ws_cost.freeze_panes = f"A{hdr_row + 1}"
 
-            for i, row_vals in enumerate(all_cost_rows, 2):
+            for i, row_vals in enumerate(all_cost_rows, hdr_row + 1):
                 alt = CLR_COSTS_ALT if (i % 2 == 0) else None
                 for col, v in enumerate(row_vals, 1):
                     data_cell(ws_cost, i, col, v, fill_hex=alt)
-            ws_cost.auto_filter.ref = ws_cost.dimensions
+            ws_cost.auto_filter.ref = (f"A{hdr_row}:{get_column_letter(len(cost_headers))}"
+                                       f"{hdr_row + len(all_cost_rows)}")
+
+    # ==========================================================================
+    # Last sheet — Scan Issues (only when the caller passes a log)
+    # ==========================================================================
+    if issues is not None:
+        ws_iss = wb.create_sheet("Scan Issues")
+        if len(issues) == 0:
+            ws_iss.cell(row=1, column=1, value=ISSUES_COMPLETE)
+            ws_iss.column_dimensions["A"].width = 50
+        else:
+            setup_sheet(ws_iss)
+            for col, h in enumerate(ISSUE_ITEM_HEADERS, 1):
+                hdr_cell(ws_iss, 1, col, h)
+            set_col_widths(ws_iss, [14, 36, 18, 44, 10, 80])
+            for r, item in enumerate(issues.items(), 2):
+                for col, v in enumerate([item.service, item.operation, item.region,
+                                         item.scope, item.status, item.message], 1):
+                    data_cell(ws_iss, r, col, v)
+            ws_iss.auto_filter.ref = ws_iss.dimensions
 
     wb.save(output_file)
 
@@ -5834,7 +5951,8 @@ def render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_syst
 # ---------------------------------------------------------------------------
 
 def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-               output_file: str, tenancy_name: str = ""):
+               output_file: str, tenancy_name: str = "",
+               issues: "ScanIssueLog | None" = None):
     """Render report as a PDF file using fpdf2."""
     try:
         from fpdf import FPDF, TextStyle
@@ -6370,6 +6488,22 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
     pdf.ln(6)
 
     # TOC is appended after all content (page numbers known at that point)
+
+    if issues is not None:
+        _h1(pdf, ISSUES_TITLE)
+        pdf.set_font(_FONT, "", 9)
+        pdf.set_text_color(*C_TEXT)
+        if len(issues) == 0:
+            pdf.cell(0, 6, ISSUES_COMPLETE, new_x="LMARGIN", new_y="NEXT")
+        else:
+            pdf.cell(0, 6, _issues_lead(issues), new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(2)
+            _data_table(pdf, ISSUE_SUMMARY_HEADERS,
+                        [[r["service"], r["operation"], r["status"], r["count"],
+                          ", ".join(r["regions"]), r["example_scope"]]
+                         for r in issues.summary()],
+                        [20, 44, 14, 12, 34, 56])
+        pdf.ln(4)
 
     # Deployment overview (infra summary table)
     if infras:
