@@ -126,6 +126,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta, timezone
@@ -153,7 +154,7 @@ log = logging.getLogger("ora-dbxchecker")
 # ---------------------------------------------------------------------------
 DATE_FORMAT = "%d-%b-%Y"
 MAX_WORKERS = 8
-VERSION = "2.2"
+VERSION = "3.0.dev0"
 
 GOOD_STATES = {"AVAILABLE", "READ_WRITE"}
 BAD_STATES = {"STOPPED", "TERMINATED", "FAILED"}
@@ -602,6 +603,105 @@ class BaseDBSystem:
     available_upgrades: list = field(default_factory=list)
     upgrade_history: list = field(default_factory=list)
     metrics: Optional[ResourceMetrics] = None
+
+# ---------------------------------------------------------------------------
+# Scan issues
+# ---------------------------------------------------------------------------
+
+# The OCI SDK vendors requests: a ConnectTimeout becomes oci.exceptions.ConnectTimeout and
+# every other transport error (read timeouts included) becomes oci.exceptions.RequestException.
+OCI_CALL_ERRORS = (
+    oci.exceptions.ServiceError,
+    oci.exceptions.RequestException,
+    oci.exceptions.ConnectTimeout,
+)
+
+ISSUE_MESSAGE_LIMIT = 300
+
+
+@dataclass
+class ScanIssue:
+    service: str    # discovery | exadata | exascale | adb | basedb | metrics | costs
+    operation: str  # SDK method name
+    region: str
+    scope: str      # compartment name/OCID, resource OCID or "tenancy"
+    status: str     # HTTP status, "timeout", "connection" or "error"
+    message: str
+
+
+def issue_status(exc: BaseException) -> str:
+    """Classify an exception as an HTTP status, "timeout", "connection" or "error"."""
+    if isinstance(exc, oci.exceptions.ServiceError):
+        return str(exc.status)
+    if isinstance(exc, oci.exceptions.ConnectTimeout):
+        return "timeout"
+    if isinstance(exc, oci.exceptions.RequestException):
+        inner = exc.args[0] if exc.args else None
+        if isinstance(inner, oci._vendor.requests.exceptions.Timeout):
+            return "timeout"
+        return "connection"
+    return "error"
+
+
+def _issue_message(exc: BaseException) -> str:
+    if isinstance(exc, oci.exceptions.ServiceError):
+        text = str(exc.message)
+    else:
+        text = f"{type(exc).__name__}: {exc}"
+    return text[:ISSUE_MESSAGE_LIMIT]
+
+
+class ScanIssueLog:
+    """Thread-safe collection of failed OCI calls."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._issues: list[ScanIssue] = []
+
+    def record(self, exc: BaseException, *, service: str, operation: str,
+               region: str, scope: str) -> None:
+        self.add(ScanIssue(service=service, operation=operation, region=region,
+                           scope=scope, status=issue_status(exc),
+                           message=_issue_message(exc)))
+
+    def add(self, issue: ScanIssue) -> None:
+        with self._lock:
+            self._issues.append(issue)
+
+    def items(self) -> list[ScanIssue]:
+        with self._lock:
+            copy = list(self._issues)
+        return sorted(copy, key=lambda i: (i.service, i.region, i.operation, i.scope))
+
+    def summary(self) -> list[dict]:
+        groups: dict[tuple[str, str, str], list[ScanIssue]] = {}
+        for issue in self.items():
+            groups.setdefault((issue.service, issue.operation, issue.status), []).append(issue)
+        rows = [
+            {
+                "service": service,
+                "operation": operation,
+                "status": status,
+                "count": len(members),
+                "regions": sorted({m.region for m in members}),
+                "example_scope": min(m.scope for m in members),
+            }
+            for (service, operation, status), members in groups.items()
+        ]
+        rows.sort(key=lambda r: (-r["count"], r["service"], r["operation"], r["status"]))
+        return rows
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._issues)
+
+
+def exit_code_for(issues: ScanIssueLog, resource_count: int) -> int:
+    """0 = complete, 3 = partial (issues and some resources), 4 = issues and no resources."""
+    if len(issues) == 0:
+        return 0
+    return 3 if resource_count > 0 else 4
+
 
 # ---------------------------------------------------------------------------
 # Helpers
