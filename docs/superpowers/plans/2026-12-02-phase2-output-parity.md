@@ -80,9 +80,8 @@ Follow-up findings: `docs/security/REVIEW-FINDINGS.md` R8, R9, R16, R17.
        not tabular, so a spreadsheet user cannot filter it.
      - **Sections (chosen):** they keep one file. A spreadsheet user gets readable tables, and a
        script splits on the `RecordType:` header rows or filters by the first cell.
-   - **Owner confirms before Task 2:** JSON is the format for programs and CSV the format for
-     people and spreadsheets. This is a format 3.x keeps, so the owner confirms it before Task 2
-     starts.
+   - **Owner confirmed sections on 2026-12-02.** JSON is the format for programs and CSV the format for
+     people and spreadsheets. This is the format 3.x keeps.
 2. **Child rows name their parent by OCID, not by display name**, because names repeat across
    compartments and regions.
    - A row with one possible parent kind uses a named column: `infra_id`, `vm_cluster_id`,
