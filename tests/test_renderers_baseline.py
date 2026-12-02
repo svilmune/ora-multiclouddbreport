@@ -25,6 +25,8 @@ def test_normalise_removes_volatile_values():
     assert normalise("Oracle Database Cloud Report  \u2014  30-Nov-2026 17:31:02") == \
         "Oracle Database Cloud Report  \u2014  <TS>"
     assert normalise('"generated": "30-Nov-2026 17:31:02"') == '"generated": "<TS>"'
+    assert normalise('"generated": "2026-12-02T10:00:00+00:00"') == '"generated": "<TS>"'
+    assert normalise('"x","2026-12-02T10:00:00+00:00","y"') == '"x","<TS>","y"'
     assert normalise("<span>Version 2.2</span>") == "<span>Version <VER></span>"
 
 
@@ -40,7 +42,7 @@ def test_golden_requires_explicit_update(monkeypatch):
 
 
 @pytest.mark.parametrize("fmt,ext", [("text", "txt"), ("html", "html"), ("csv", "csv"), ("json", "json")])
-def test_render_matches_golden(dbx, tmp_path, fmt, ext):
+def test_render_matches_golden(dbx, monkeypatch, tmp_path, fmt, ext):
     model = build_sample_model(dbx)
     cost_map, resource_cost_map = build_sample_costs(dbx)
     out = tmp_path / f"out.{ext}"
@@ -53,9 +55,13 @@ def test_render_matches_golden(dbx, tmp_path, fmt, ext):
         dbx.render_html(*args, str(out), tenancy_name=tenancy,
                         cost_map=cost_map, resource_cost_map=resource_cost_map)
     elif fmt == "csv":
-        dbx.render_csv(*args, str(out), tenancy_name=tenancy)
+        monkeypatch.setattr(dbx, "VERSION", "0.0.test")
+        dbx.render_csv(*args, str(out), tenancy_name=tenancy, issues=dbx.ScanIssueLog(),
+                       cost_map=cost_map, resource_cost_map=resource_cost_map)
     else:
-        dbx.render_json(*args, str(out), tenancy_name=tenancy)
+        monkeypatch.setattr(dbx, "VERSION", "0.0.test")
+        dbx.render_json(*args, str(out), tenancy_name=tenancy, issues=dbx.ScanIssueLog(),
+                        cost_map=cost_map, resource_cost_map=resource_cost_map)
     assert_matches_golden(f"sample.{ext}", out.read_text(encoding="utf-8"))
 
 

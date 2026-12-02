@@ -199,6 +199,11 @@ def build_sample_model(dbx) -> dict:
                                               action="APPLY", lifecycle_state="SUCCEEDED",
                                               time_started="2025-10-20 01:00",
                                               time_ended="2025-10-20 01:45")],
+        available_upgrades=[dbx.BaseDBUpgrade(component="GI", os_version="N/A",
+                                              gi_version="23.4.0.0.0")],
+        upgrade_history=[dbx.BaseDBUpgradeHistory(action="PRECHECK", lifecycle_state="SUCCEEDED",
+                                                  time_started="2025-11-01 01:00",
+                                                  time_ended="2025-11-01 01:20")],
         metrics=dbx.ResourceMetrics(avg_cpu_pct=8.0, max_cpu_pct=30.5,
                                     avg_storage_pct=44.0, max_storage_gb=210.0),
     )

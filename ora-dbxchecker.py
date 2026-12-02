@@ -128,7 +128,7 @@ import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, fields
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -138,6 +138,7 @@ from circuitbreaker import CircuitBreakerError  # oci dependency
 from oci.pagination import list_call_get_all_results
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from rich.table import Table
@@ -156,6 +157,7 @@ log = logging.getLogger("ora-dbxchecker")
 DATE_FORMAT = "%d-%b-%Y"
 MAX_WORKERS = 8
 VERSION = "3.0.dev0"
+SCHEMA_VERSION = "3.0"  # version of the JSON report layout
 
 GOOD_STATES = {"AVAILABLE", "READ_WRITE"}
 BAD_STATES = {"STOPPED", "TERMINATED", "FAILED"}
@@ -721,8 +723,7 @@ def print_issue_summary(console: Console, issues: ScanIssueLog, fmt: str,
     if len(rows) > ISSUE_SUMMARY_MAX_ROWS:
         console.print(f"  … and {len(rows) - ISSUE_SUMMARY_MAX_ROWS} more", **plain)
     if fmt == "csv":
-        where = ("CSV output does not include scan issues yet; "
-                 "use --format json or xlsx for the full list.")
+        where = f"See the ISSUE rows in {output_file or 'the output above'}."
     else:
         where = f"See the Scan issues section in {output_file or 'the output above'}."
     console.print(f"Scan incomplete: {len(issues)} issue(s). {where}", style="yellow", **plain)
@@ -743,6 +744,37 @@ def _issues_lead(issues: "ScanIssueLog") -> str:
 
 def _has_cost_issue(issues: "ScanIssueLog | None") -> bool:
     return issues is not None and any(i.service == "costs" for i in issues.items())
+
+
+COSTS_NOT_REQUESTED = "not_requested"
+COSTS_INCLUDED = "included"
+COSTS_PARTIAL = "partial"
+COSTS_UNAVAILABLE = "unavailable"
+
+
+def _costs_status(cost_map: dict | None, resource_cost_map: dict | None,
+                  issues: "ScanIssueLog | None") -> str:
+    """Say whether cost data is in the report: not requested, included, partial or unavailable."""
+    has_data = bool(cost_map) or bool(resource_cost_map)
+    if _has_cost_issue(issues):
+        return COSTS_PARTIAL if has_data else COSTS_UNAVAILABLE
+    if cost_map is None and resource_cost_map is None:
+        return COSTS_NOT_REQUESTED
+    return COSTS_INCLUDED
+
+
+def _report_generated() -> str:
+    """UTC timestamp for the JSON and CSV reports, for example 2026-12-02T10:00:00+00:00."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _resource_cost_rows(resource_cost_map: dict | None) -> list[dict]:
+    """One row per resource, sorted by resource id; None gives no rows."""
+    return [
+        {"resource_id": rid, "currency": entry["currency"],
+         "daily": entry["daily"], "30d": entry["30d"]}
+        for rid, entry in sorted((resource_cost_map or {}).items())
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1869,7 +1901,7 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
             )
             pts = [dp.value for md in resp.data for dp in md.aggregated_datapoints]
             return pts
-        except OCI_CALL_ERRORS as e:
+        except OCI_CALL_ERRORS as e:  # scan-issue: ignore (records the first failure per resource; repeats are the same failure)
             log.debug("Metrics query failed for %s: %s", resource_id, _issue_message(e))
             if not recorded:
                 recorded = True
@@ -4941,119 +4973,185 @@ def _emit_html_footer(buf: io.StringIO):
 # CSV Renderer
 # ---------------------------------------------------------------------------
 
+# Child fields never become cells: each is a row type of its own, or flattened columns.
+CSV_CHILD_FIELDS = frozenset({
+    "vm_clusters", "db_homes", "databases", "pdbs", "db_nodes", "available_updates",
+    "containers", "available_patches", "patch_history", "available_upgrades",
+    "upgrade_history", "metrics", "next_maintenance", "last_maintenance",
+    "client_subnet", "backup_subnet",
+})
+CSV_HEADER_PREFIX = "RecordType:"
+
+_CAPACITY_KEYS = list(_capacity_summary(ExadataInfrastructure()))
+_SUBNET_COLUMNS = ["client_subnet_name", "client_subnet_cidr_block",
+                   "backup_subnet_name", "backup_subnet_cidr_block"]
+_RESOURCE_COST_WINDOWS = ("daily", "30d")
+
+# (record type, parent columns, dataclass, extra columns), in output order. Columns are the
+# parent columns, then the dataclass columns, then the extras.
+CSV_SECTIONS = (
+    ("REPORT", [], None, ["schema_version", "tool_version", "tenancy", "generated",
+                          "scan_complete", "costs_status"]),
+    ("INFRA", [], ExadataInfrastructure, []),
+    ("MAINTENANCE", ["infra_id", "window"], MaintenanceInfo, []),
+    ("CAPACITY", ["infra_id"], None, _CAPACITY_KEYS),
+    ("VM_CLUSTER", ["infra_id"], VMCluster, _SUBNET_COLUMNS),
+    ("VM_UPDATE", ["vm_cluster_id"], VMClusterUpdate, []),
+    ("DB_NODE", ["vm_cluster_id"], DBNode, []),
+    ("EXASCALE_VAULT", [], ExascaleStorageVault, []),
+    ("EXASCALE_VM_CLUSTER", [], ExascaleVmCluster, []),
+    ("AVM_CLUSTER", [], CloudAutonomousVmCluster, []),
+    ("ACD", [], AutonomousContainerDB, []),
+    ("ADB", [], AutonomousDB, []),
+    ("BASEDB_SYSTEM", [], BaseDBSystem, []),
+    ("BASEDB_NODE", ["system_id"], DBNodeInfo, []),
+    ("BASEDB_PATCH", ["system_id"], BaseDBPatch, []),
+    ("BASEDB_PATCH_HISTORY", ["system_id"], BaseDBPatchHistory, []),
+    ("BASEDB_UPGRADE", ["system_id"], BaseDBUpgrade, []),
+    ("BASEDB_UPGRADE_HISTORY", ["system_id"], BaseDBUpgradeHistory, []),
+    ("DB_HOME", ["parent_type", "parent_id"], DBHome, []),
+    ("DATABASE", ["parent_type", "parent_id", "db_home_name"], Database, []),
+    ("PDB", ["db_id"], PDB, []),
+    ("METRICS", ["resource_type", "resource_id", "resource_name"], ResourceMetrics, []),
+    ("COST", [], CostEntry, []),
+    ("RESOURCE_COST", [], None, ["resource_id", "window", "category", "amount", "currency"]),
+    ("ISSUE", [], ScanIssue, []),
+)
+CSV_RECORD_TYPES = [section[0] for section in CSV_SECTIONS]
+
+
+def _csv_columns(cls) -> list[str]:
+    return [f.name for f in fields(cls) if f.name not in CSV_CHILD_FIELDS]
+
+
+def _csv_cell(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, sort_keys=True)
+    text = str(value)
+    # Spreadsheet formula injection (R19): neutralise cells Excel would evaluate.
+    # A leading "-" is left alone when the cell is a number (negative capacity values).
+    if text.startswith(("=", "+", "@", "\t", "\r")):
+        return "'" + text
+    if text.startswith("-"):
+        try:
+            float(text)
+        except ValueError:
+            return "'" + text
+    return text
+
+
 def render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
-               output_file: str | None, tenancy_name: str = ""):
+               output_file: str | None, tenancy_name: str = "",
+               issues: "ScanIssueLog | None" = None, cost_map: dict | None = None,
+               resource_cost_map: dict | None = None):
     fh = open(output_file, "w", newline="", encoding="utf-8") if output_file else sys.stdout
     try:
-        _render_csv_body(fh, infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, tenancy_name)
+        _render_csv_body(fh, infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
+                         tenancy_name, issues, cost_map, resource_cost_map)
     finally:
         if output_file:
             fh.close()
 
 
-def _render_csv_body(fh, infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, tenancy_name):
-    writer = csv.writer(fh, quoting=csv.QUOTE_ALL)
+def _render_csv_body(fh, infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
+                     tenancy_name, issues, cost_map, resource_cost_map):
+    rows: dict[str, list[list[str]]] = {name: [] for name in CSV_RECORD_TYPES}
 
-    # Header comments
-    now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
-    header_lines = [
-        f"# Exadata Cloud Deployment Report - CSV Export",
-        f"# Generated: {now}",
-    ]
-    if tenancy_name:
-        header_lines.append(f"# Tenancy: {tenancy_name}")
-    header_lines += [
-        "# RecordType column identifies the row type.",
-        "# INFRA / NOTE / CAPACITY / MAINTENANCE / VM_CLUSTER / VM_UPDATE / DB_NODE / DB_HOME / DATABASE / PDB",
-    ]
-    for line in header_lines:
-        fh.write(line + "\n")
+    def add(record_type, *parents, obj=None, extras=()):
+        cols = _csv_columns(type(obj)) if obj is not None else []
+        rows[record_type].append([record_type, *(_csv_cell(v) for v in (
+            *parents, *(getattr(obj, c) for c in cols), *extras))])
 
-    writer.writerow(["RecordType", "Col1", "Col2", "Col3", "Col4", "Col5",
-                      "Col6", "Col7", "Col8", "Col9", "Col10", "Col11",
-                      "Col12", "Col13", "Col14", "Col15", "Col16", "Col17",
-                      "Col18", "Col19", "Col20", "Col21"])
+    def add_metrics(resource_type, resource_id, resource_name, metrics):
+        if metrics is not None:
+            add("METRICS", resource_type, resource_id, resource_name, obj=metrics)
+
+    def add_db_homes(parent_type, parent_id, db_homes):
+        for home in db_homes:
+            add("DB_HOME", parent_type, parent_id, obj=home)
+            for db in home.databases:
+                add("DATABASE", parent_type, parent_id, home.name, obj=db)
+                for pdb in db.pdbs:
+                    add("PDB", db.db_id, obj=pdb)
+
+    add("REPORT", extras=[
+        SCHEMA_VERSION, VERSION, tenancy_name or "", _report_generated(),
+        "" if issues is None else str(len(issues) == 0),
+        _costs_status(cost_map, resource_cost_map, issues)])
 
     for infra in infras:
-        writer.writerow(["INFRA", infra.name, infra.shape, infra.time_created,
-                          infra.compute_count, infra.max_cpu_count,
-                          infra.storage_count, infra.storage_size_tb,
-                          infra.storage_server_version, infra.customer_contacts,
-                          infra.compartment_name,
-                          infra.db_server_version, infra.monthly_db_server_version,
-                          infra.monthly_storage_server_version,
-                          infra.availability_domain, infra.subscription_id])
-
-        if infra.notes:
-            writer.writerow(["NOTE", infra.name, infra.notes])
-
-        # Maintenance rows
-        for label, maint in [("NEXT", infra.next_maintenance), ("LAST", infra.last_maintenance)]:
-            if maint:
-                writer.writerow(["MAINTENANCE", infra.name, label,
-                                  maint.display_name, maint.time_scheduled,
-                                  maint.maintenance_type, maint.maintenance_subtype,
-                                  maint.patching_mode, maint.lifecycle_state,
-                                  maint.target_db_server_version,
-                                  maint.target_storage_server_version])
-
+        add("INFRA", obj=infra)
+        for window, maint in (("NEXT", infra.next_maintenance), ("LAST", infra.last_maintenance)):
+            if maint is not None:
+                add("MAINTENANCE", infra.infra_id, window, obj=maint)
         cap = _capacity_summary(infra)
-        writer.writerow(["CAPACITY", infra.name, cap["cpu_label"],
-                          _fmt_num(cap["total_cpu"]), _fmt_num(cap["used_cpu"]),
-                          _fmt_num(cap["avail_cpu"]),
-                          _fmt_num(cap["total_mem_gb"]), _fmt_num(cap["used_mem_gb"]),
-                          _fmt_num(cap["avail_mem_gb"]),
-                          _fmt_num(cap["total_local_gb"]), _fmt_num(cap["used_local_gb"]),
-                          _fmt_num(cap["avail_local_gb"]),
-                          _fmt_num(cap["total_asm_tb"]), _fmt_num(cap["used_asm_tb"]),
-                          _fmt_num(cap["avail_asm_tb"])])
-
+        add("CAPACITY", infra.infra_id, extras=[
+            v if k in ("cpu_label", "capacity_note") else _fmt_num(v) for k, v in cap.items()])
         for vm in infra.vm_clusters:
-            writer.writerow(["VM_CLUSTER", vm.name, vm.system_version,
-                              vm.lifecycle_state, vm.cpu_core_count, vm.memory_gb,
-                              vm.license_model, vm.data_storage_pct,
-                              vm.scan_dns_name, vm.scan_ips, vm.scan_port,
-                              vm.scan_tls_port, vm.nsg_ids, vm.cluster_hostname,
-                              vm.cluster_storage_size_tb,
-                              vm.client_subnet.name, vm.client_subnet.cidr_block,
-                              vm.backup_subnet.name, vm.backup_subnet.cidr_block,
-                              vm.gi_version, vm.time_created,
-                              vm.availability_domain, vm.zone_id,
-                              vm.subscription_id, vm.cloud_providers,
-                              vm.tde_key_store_type])
-
+            add("VM_CLUSTER", infra.infra_id, obj=vm, extras=[
+                vm.client_subnet.name, vm.client_subnet.cidr_block,
+                vm.backup_subnet.name, vm.backup_subnet.cidr_block])
             for u in vm.available_updates:
-                writer.writerow(["VM_UPDATE", vm.name, u.update_type, u.version,
-                                  u.description, u.time_released, u.lifecycle_state])
+                add("VM_UPDATE", vm.vm_cluster_id, obj=u)
+            for node in vm.db_nodes:
+                add("DB_NODE", vm.vm_cluster_id, obj=node)
+            add_db_homes("VM_CLUSTER", vm.vm_cluster_id, vm.db_homes)
+            add_metrics("VM_CLUSTER", vm.vm_cluster_id, vm.name, vm.metrics)
 
-            for n in vm.db_nodes:
-                writer.writerow(["DB_NODE", vm.name, n.hostname, n.client_ip, n.backup_ip,
-                                 n.lifecycle_state, n.cpu_core_count,
-                                 n.memory_size_in_gbs, n.db_node_storage_size_in_gbs,
-                                 n.fault_domain])
+    for vault in exascale_vaults:
+        add("EXASCALE_VAULT", obj=vault)
+        for vm in vault.vm_clusters:
+            add("EXASCALE_VM_CLUSTER", obj=vm)
+            add_db_homes("EXASCALE_VM_CLUSTER", vm.vm_cluster_id, vm.db_homes)
 
-            for home in vm.db_homes:
-                writer.writerow(["DB_HOME", vm.name, home.name, home.db_version])
-                for db in home.databases:
-                    conn_json = json.dumps(db.connection_strings) if db.connection_strings else "{}"
-                    writer.writerow(["DATABASE", vm.name, home.name, db.name,
-                                      db.db_unique_name, db.lifecycle_state,
-                                      db.character_set,
-                                      db.dg_role, db.dg_protection_mode,
-                                      db.dg_transport_type, db.dg_apply_lag,
-                                      db.encryption,
-                                      db.backup_enabled, db.full_backup_day,
-                                      db.backup_window, db.full_backup_window,
-                                      db.recovery_window_days, db.backup_destination,
-                                      conn_json,
-                                      db.data_storage_gb, db.reco_storage_gb, db.redo_storage_gb])
-                    for pdb in db.pdbs:
-                        pdb_conn_json = json.dumps(pdb.connection_strings) if pdb.connection_strings else "{}"
-                        writer.writerow(["PDB", vm.name, home.name, db.name,
-                                          pdb.name, pdb.lifecycle_state,
-                                          pdb.open_mode, pdb.is_restricted,
-                                          pdb.node_open_modes, pdb.encryption,
-                                          pdb_conn_json])
+    dedicated = []
+    for avm in avm_clusters:
+        add("AVM_CLUSTER", obj=avm)
+        for acd in avm.containers:
+            add("ACD", obj=acd)
+            dedicated.extend(acd.databases)
+    for adb in [*adb_serverless, *dedicated]:
+        add("ADB", obj=adb)
+        add_metrics("ADB", adb.db_id, adb.name, adb.metrics)
+
+    for system in base_systems:
+        add("BASEDB_SYSTEM", obj=system)
+        for item, record_type in ((system.db_nodes, "BASEDB_NODE"),
+                                  (system.available_patches, "BASEDB_PATCH"),
+                                  (system.patch_history, "BASEDB_PATCH_HISTORY"),
+                                  (system.available_upgrades, "BASEDB_UPGRADE"),
+                                  (system.upgrade_history, "BASEDB_UPGRADE_HISTORY")):
+            for child in item:
+                add(record_type, system.system_id, obj=child)
+        add_db_homes("BASEDB_SYSTEM", system.system_id, system.db_homes)
+        add_metrics("BASEDB_SYSTEM", system.system_id, system.name, system.metrics)
+
+    for entries in (cost_map or {}).values():
+        for entry in entries:
+            add("COST", obj=entry)
+    for row in _resource_cost_rows(resource_cost_map):
+        for window in _RESOURCE_COST_WINDOWS:
+            for category, _skus in EXADATA_COST_CATEGORIES:
+                add("RESOURCE_COST", extras=[row["resource_id"], window, category,
+                                             row[window].get(category, 0.0), row["currency"]])
+
+    if issues is not None:
+        for issue in issues.items():
+            add("ISSUE", obj=issue)
+
+    writer = csv.writer(fh, quoting=csv.QUOTE_ALL)
+    first = True
+    for record_type, parents, cls, extras in CSV_SECTIONS:
+        if record_type == "ISSUE" and issues is None:
+            continue
+        if not first:
+            writer.writerow([])
+        first = False
+        columns = parents + (_csv_columns(cls) if cls is not None else []) + extras
+        writer.writerow([f"{CSV_HEADER_PREFIX}{record_type}", *columns])
+        writer.writerows(rows[record_type])
 
 # ---------------------------------------------------------------------------
 # JSON Renderer
@@ -5067,15 +5165,29 @@ def _json_serializer(obj):
 
 def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str | None, tenancy_name: str = "",
-                issues: "ScanIssueLog | None" = None):
+                issues: "ScanIssueLog | None" = None, cost_map: dict | None = None,
+                resource_cost_map: dict | None = None):
     payload = {
+        "schema_version": SCHEMA_VERSION,
+        "tool_version": VERSION,
         "tenancy": tenancy_name or None,
-        "generated": datetime.now().strftime("%d-%b-%Y %H:%M:%S"),
-        "data": [asdict(i) for i in infras],
+        "generated": _report_generated(),
     }
     if issues is not None:
         payload["scan_complete"] = len(issues) == 0
         payload["scan_issues"] = [asdict(i) for i in issues.items()]
+    payload.update({
+        "costs_status": _costs_status(cost_map, resource_cost_map, issues),
+        "exadata_infrastructures": [asdict(i) for i in infras],
+        "exascale_vaults": [asdict(v) for v in exascale_vaults],
+        "autonomous_vm_clusters": [asdict(c) for c in avm_clusters],
+        "autonomous_databases_serverless": [asdict(d) for d in adb_serverless],
+        "base_db_systems": [asdict(b) for b in base_systems],
+        "costs": {
+            "by_compartment": [asdict(e) for entries in (cost_map or {}).values() for e in entries],
+            "by_resource": _resource_cost_rows(resource_cost_map),
+        },
+    })
     content = json.dumps(payload, indent=2, default=_json_serializer)
     if output_file:
         with open(output_file, "w", encoding="utf-8") as f:
@@ -6604,7 +6716,7 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
 @click.option("--include-metrics", "include_metrics", is_flag=True, default=False,
               help="Fetch 7-day CPU/Memory/Storage usage metrics (slower; requires Monitoring read access).")
 @click.option("--include-costs", "include_costs", is_flag=True, default=False,
-              help="Fetch daily and 30-day DB cost per SKU from OCI Usage API. Adds a Cost Summary section to text/HTML and a Costs sheet to XLSX. Requires 'read usage-reports' IAM permission.")
+              help="Fetch daily and 30-day DB cost per SKU from OCI Usage API. Adds a Cost Summary section to text/HTML, a Costs sheet to XLSX, the costs block to JSON and COST/RESOURCE_COST rows to CSV. Requires 'read usage-reports' IAM permission.")
 @click.option("--show-terminated", "show_terminated", is_flag=True, default=False,
               help="Include TERMINATED resources in output (default: hidden).")
 @click.option("--theme", "html_theme", type=click.Choice(["dark", "light"], case_sensitive=False),
@@ -6653,7 +6765,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         sys.exit(1)
 
     tenancy_id = oci_config.get("tenancy")
-    cost_map: dict = {}  # compartment_id → list[CostEntry]; populated when --include-costs
+    cost_map: dict | None = None  # compartment_id → list[CostEntry]; a dict once --include-costs runs
 
     # Fetch tenancy name for reports
     tenancy_name = ""
@@ -6820,7 +6932,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             )
             sys.exit(1)
 
-    resource_cost_map: dict = {}  # resource_id → per-category costs; populated with --include-costs
+    resource_cost_map: dict | None = None  # resource_id → per-category costs; a dict once --include-costs runs
     if include_costs:
         if not tenancy_id:
             err_console.print("[yellow]Warning:[/yellow] Cannot fetch costs — tenancy OCID unknown.")
@@ -6839,7 +6951,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                     f"{len(resource_cost_map)} resource(s)"
                 )
             except Exception as e:  # the one boundary: records, so an OCI status is kept
-                err_console.print(f"[yellow]Warning:[/yellow] Cost data unavailable: {e}")
+                err_console.print(f"[yellow]Warning:[/yellow] Cost data unavailable: {escape(_issue_message(e))}")
                 issues.record(e, service="costs", operation="cost aggregation",
                               region="global", scope="tenancy")
                 cost_map = {}
@@ -6859,10 +6971,12 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                     resource_cost_map=resource_cost_map, issues=issues)
     elif fmt == "csv":
         render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                   tenancy_name=tenancy_name)
+                   tenancy_name=tenancy_name, issues=issues, cost_map=cost_map,
+                   resource_cost_map=resource_cost_map)
     elif fmt == "json":
         render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name, issues=issues)
+                    tenancy_name=tenancy_name, issues=issues, cost_map=cost_map,
+                    resource_cost_map=resource_cost_map)
     elif fmt == "xlsx":
         render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                     tenancy_name=tenancy_name, cost_map=cost_map, resource_cost_map=resource_cost_map,
@@ -6878,7 +6992,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         err_console.print("[green]Done.[/green]")
 
     if len(issues) > 0:
-        # Always shown: --quiet must not hide a partial failure (CSV has no issues section).
+        # Always shown: --quiet must not hide a partial failure.
         print_issue_summary(Console(stderr=True, theme=THEME), issues, fmt, output_file)
     sys.exit(exit_code_for(issues, total))
 

@@ -1,7 +1,8 @@
 """Every except around an OCI call in SCOPE follows the handler rule (Global Constraints).
 
 A handler that catches ServiceError, OCI_CALL_ERRORS or Exception must do one of:
-  1. call .record(...);
+  1. call .record(...) as a top-level statement of the handler body (a record inside an
+     if/for/with does not count);
   2. consist of nothing but `raise`;
   3. end in sys.exit(...)  (only inside main);
   4. carry `# scan-issue: ignore (<reason>)` on the except line.
@@ -40,8 +41,9 @@ def _caught_names(node) -> set[str]:
 
 def _records(handler: ast.ExceptHandler) -> bool:
     return any(
-        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "record"
-        for stmt in handler.body for n in ast.walk(stmt)
+        isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr == "record"
+        for stmt in handler.body
     )
 
 
@@ -128,6 +130,10 @@ def f():
     try: x()
     except oci.exceptions.RequestException:
         pass
+    try: x()
+    except Exception as e:
+        if e:
+            issues.record(e, service="s", operation="o", region="r", scope="c")
 def main():
     try: x()
     except Exception:
@@ -135,5 +141,6 @@ def main():
 '''
     offenders, found = find_offenders(src, {"f", "main"})
     assert found == {"f", "main"}
-    assert [o.split(" in ")[1] for o in offenders] == ["f.inner", "f", "f"]
-    assert int(offenders[-1].split(":")[1].split()[0]) == 24  # the RequestException case
+    assert [o.split(" in ")[1] for o in offenders] == ["f.inner", "f", "f", "f"]
+    # inner, sys.exit outside main, RequestException, and the record nested in an `if`
+    assert [int(o.split(":")[1].split()[0]) for o in offenders] == [18, 21, 24, 27]

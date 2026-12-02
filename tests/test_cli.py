@@ -114,7 +114,10 @@ def test_exit_4_writes_issues_only_report(dbx, monkeypatch, tmp_path):
     assert result.exit_code == 4, result.stderr
     data = report(tmp_path)
     assert data["scan_issues"]
-    assert data["data"] == []
+    assert data["scan_complete"] is False
+    assert all(data[k] == [] for k in ("exadata_infrastructures", "exascale_vaults",
+                                       "autonomous_vm_clusters", "autonomous_databases_serverless",
+                                       "base_db_systems"))
 
 
 def test_exit_0_when_tenancy_is_empty(dbx, monkeypatch, tmp_path):
@@ -215,7 +218,7 @@ def test_per_compartment_denials_do_not_warn(dbx, monkeypatch, tmp_path, caplog)
     assert "WARNING:" not in result.stderr
 
 
-def test_csv_run_prints_summary_and_csv_pointer(dbx, monkeypatch, tmp_path):
+def test_csv_run_prints_summary_and_issue_rows_pointer(dbx, monkeypatch, tmp_path):
     from fakes import service_error
     ident = FakeClient(**IDENTITY, list_compartments=lambda *a, **kw: ok([
         SimpleNamespace(id="c-denied", name="denied")]))
@@ -230,8 +233,7 @@ def test_csv_run_prints_summary_and_csv_pointer(dbx, monkeypatch, tmp_path):
                             "--output", "out.csv"])
     assert result.exit_code == 3, result.stderr
     assert "  exadata list_cloud_exadata_infrastructures 403 x1" in result.stderr
-    assert ("Scan incomplete: 1 issue(s). CSV output does not include scan issues yet; "
-            "use --format json or xlsx for the full list.") in result.stderr
+    assert "Scan incomplete: 1 issue(s). See the ISSUE rows in out.csv." in result.stderr
     assert "See the Scan issues section" not in result.stderr
 
 
@@ -244,6 +246,7 @@ def test_quiet_csv_still_prints_issue_summary(dbx, monkeypatch, tmp_path):
     assert result.exit_code == 4, result.stderr
     assert "  exadata list_cloud_exadata_infrastructures 403 x1" in result.stderr
     assert "Scan incomplete: 1 issue(s)" in result.stderr
+    assert "SeetheISSUErowsinout.csv." in "".join(result.stderr.split())
     assert "Report written to" not in result.stderr  # other --quiet behaviour unchanged
 
 
@@ -295,7 +298,7 @@ def vm_cluster_denied_db():
 def _assert_infra_kept_without_clusters(result, tmp_path):
     assert result.exit_code == 3, result.stderr
     data = report(tmp_path)
-    [infra] = data["data"]
+    [infra] = data["exadata_infrastructures"]
     assert infra["infra_id"] == INFRA_ID
     assert infra["vm_clusters"] == []
     [issue] = data["scan_issues"]
@@ -333,8 +336,43 @@ def test_ocid_collection_failure_is_recorded_not_raised(dbx, monkeypatch, tmp_pa
                       args=["--ocid", INFRA_ID, "--format", "json", "--output", "out.json"])
     assert result.exit_code == 4, result.stderr
     data = report(tmp_path)
-    assert data["data"] == []
+    assert data["exadata_infrastructures"] == []
     [issue] = data["scan_issues"]
     assert (issue["service"], issue["operation"], issue["scope"], issue["status"],
             issue["region"]) == ("exadata", "collect_infrastructure", INFRA_ID, "timeout",
                                  FAKE_REGION)
+
+
+def test_cost_boundary_prints_trimmed_message(dbx, monkeypatch, tmp_path):
+    def boom(*a, **kw):
+        raise RuntimeError("x" * 400)
+
+    result = run_main(monkeypatch, tmp_path, identity=FakeClient(**IDENTITY), db=one_infra_db(),
+                      usage=FakeClient(request_summarized_usages=boom),
+                      args=["--tenancy", "--type", "exadata", "--include-costs",
+                            "--format", "json", "--output", "out.json"])
+    flat = "".join(result.stderr.split())  # Rich wraps stderr at the console width
+    assert result.exit_code == 3, result.stderr
+    assert "Costdataunavailable:RuntimeError:" in flat
+    assert "x" * 301 not in flat
+
+
+def test_cost_boundary_escapes_markup(dbx, monkeypatch, tmp_path):
+    def boom(*a, **kw):
+        raise RuntimeError("bad [/x] markup")
+
+    result = run_main(monkeypatch, tmp_path, identity=FakeClient(**IDENTITY), db=one_infra_db(),
+                      usage=FakeClient(request_summarized_usages=boom),
+                      args=["--tenancy", "--type", "exadata", "--include-costs",
+                            "--format", "json", "--output", "out.json"])
+    flat = "".join(result.stderr.split())  # Rich wraps stderr at the console width
+    assert result.exit_code == 3, result.stderr
+    assert "bad[/x]markup" in flat
+
+
+def test_exit_4_text_report_goes_to_stdout(dbx, monkeypatch, tmp_path):
+    ident, db = denied_tenancy(2)
+    result = run_main(monkeypatch, tmp_path, identity=ident, db=db,
+                      args=["--tenancy", "--type", "exadata", "--format", "text"])
+    assert result.exit_code == 4, result.stderr
+    assert "Scan issues" in result.stdout

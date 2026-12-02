@@ -104,11 +104,11 @@ The report lists the OCI calls that failed (denied, missing or timed-out), or sa
 - text, HTML and PDF: a **Scan issues** section, shown first;
 - JSON: the `scan_complete` and `scan_issues` keys;
 - XLSX: a `Scan Issues` sheet;
-- CSV: not yet; it gets the list in a later release. Use `--format json` or `xlsx` for the full list.
+- CSV: `ISSUE` rows, and `scan_complete` in the `REPORT` row.
 
 When issues exist, a grouped summary (at most 10 rows) is also printed to stderr, even with `--quiet`.
 
-On exit 4 the requested report is still written, holding the scan issues and an empty inventory (except CSV, see above). A scan that finds no resources and has no issues exits 0 without writing a report ("No database resources found.").
+On exit 4 the requested report is still written, holding the scan issues and an empty inventory. A scan that finds no resources and has no issues exits 0 without writing a report ("No database resources found.").
 
 ### Options
 
@@ -124,7 +124,7 @@ On exit 4 the requested report is still written, holding the scan issues and an 
 | `--output PATH` | Write output to file; relative paths only. Auto-generated for html/csv/json/xlsx/pdf if omitted |
 | `--nodbinfo` | Skip DB Home, Database, and PDB collection |
 | `--include-metrics` | Fetch 7-day avg/peak CPU, Memory, and Storage metrics from OCI Monitoring. Adds a Metrics sheet to XLSX and highlighted panels to text/HTML output. Requires `read metrics` IAM permission. Slower — one API call per metric per resource. |
-| `--include-costs` | Fetch daily and 30-day billing cost per DB SKU from OCI Usage API. Adds a Cost Summary section to text/HTML output (grouped by compartment, with infrastructure membership) and a Costs sheet to XLSX. Requires `read usage-reports` IAM permission. |
+| `--include-costs` | Fetch daily and 30-day billing cost per DB SKU from OCI Usage API. Adds a Cost Summary section to text/HTML output (grouped by compartment, with infrastructure membership) a Costs sheet to XLSX, the `costs` block to JSON and `COST`/`RESOURCE_COST` rows to CSV. Requires `read usage-reports` IAM permission. |
 | `--show-terminated` | Include TERMINATED resources in output (default: TERMINATED resources are hidden) |
 | `--profile TEXT` | OCI config profile name (default: `DEFAULT`) |
 | `--auth [config\|instance_principal\|resource_principal]` | Authentication method (default: `config`) |
@@ -204,23 +204,68 @@ A4 portrait PDF report matching the HTML colour palette. Includes a branded page
 
 ### CSV
 
-Flat record-oriented format with a `RecordType` discriminator in column 1:
+Typed sections, one per record type, in a fixed order. Every section is written even when it has no rows. A section is a header row followed by its data rows. A blank row separates one section from the next; there is no blank row after the last section. The header's first cell is `RecordType:<TYPE>`, followed by the column names. Every data row starts with its record type, so the header and its rows have the same length. Cells are all quoted; `None` is an empty cell, dicts and lists are JSON, and numbers are unrounded. `CAPACITY` cells are display-formatted like the other reports (rounded, `N/A` for unknown values). To stop spreadsheets evaluating OCI text as a formula, a cell that starts with `=`, `+`, `@`, a tab or a carriage return, or with `-` and is not a number, gets a leading `'` (for example a time zone `+05:30` is written `'+05:30`); strip it when reading the CSV programmatically, or use the JSON, which keeps raw values. Child rows carry the OCID of their parent in the leading columns, so sections can be joined.
 
 | RecordType | Content |
 |------------|---------|
-| `INFRA` | Infrastructure details (name, shape, compute/storage counts, versions) |
-| `CAPACITY` | CPU, memory, storage capacity (total/used/available) |
-| `MAINTENANCE` | Next/last maintenance window details |
-| `VM_CLUSTER` | VM cluster configuration (SCAN, subnets, NSGs, versions, licensing) |
-| `VM_UPDATE` | Available OS/GI updates per VM cluster |
-| `DB_NODE` | DB node details per VM cluster |
-| `DB_HOME` | DB home name and version |
-| `DATABASE` | Database details including connection strings (JSON) |
-| `PDB` | Pluggable database details including connection strings (JSON) |
+| `REPORT` | One row: `schema_version`, `tool_version`, `tenancy`, `generated`, `scan_complete` (empty without a scan issue log), `costs_status` |
+| `INFRA` | Exadata infrastructure details |
+| `MAINTENANCE` | Next and last maintenance, per `infra_id` (`window` is `NEXT` or `LAST`) |
+| `CAPACITY` | CPU, memory and storage capacity (total/used/available), per `infra_id` |
+| `VM_CLUSTER` | VM clusters per `infra_id`, with the client and backup subnet name and CIDR |
+| `VM_UPDATE` | Available OS/GI updates, per `vm_cluster_id` |
+| `DB_NODE` | DB nodes, per `vm_cluster_id` |
+| `EXASCALE_VAULT` | Exascale storage vaults |
+| `EXASCALE_VM_CLUSTER` | Exascale VM clusters |
+| `AVM_CLUSTER` | Autonomous VM clusters |
+| `ACD` | Autonomous Container Databases (`avm_cluster_id` points to `AVM_CLUSTER`) |
+| `ADB` | Autonomous databases: serverless first, then dedicated (`container_id` points to `ACD`) |
+| `BASEDB_SYSTEM` | Base Database systems |
+| `BASEDB_NODE` | Base DB nodes, per `system_id` |
+| `BASEDB_PATCH` | Available Base DB patches, per `system_id` |
+| `BASEDB_PATCH_HISTORY` | Base DB patch history, per `system_id` |
+| `BASEDB_UPGRADE` | Available Base DB upgrades, per `system_id` |
+| `BASEDB_UPGRADE_HISTORY` | Base DB upgrade history, per `system_id` |
+| `DB_HOME` | DB homes; `parent_type` is `VM_CLUSTER`, `EXASCALE_VM_CLUSTER` or `BASEDB_SYSTEM`, and `parent_id` its OCID |
+| `DATABASE` | Databases, with `parent_type`, `parent_id`, `db_home_name` and connection strings (JSON) |
+| `PDB` | Pluggable databases, per `db_id` |
+| `METRICS` | 7-day CPU/memory/storage metrics (`resource_type` is `VM_CLUSTER`, `ADB` or `BASEDB_SYSTEM`) |
+| `COST` | Cost per SKU and compartment (with `--include-costs`) |
+| `RESOURCE_COST` | Cost per resource, window (`daily`, `30d`) and category (with `--include-costs`) |
+| `ISSUE` | Scan issues; written only when a scan ran |
 
 ### JSON
 
-Full data model serialized via `dataclasses.asdict()`. Datetimes rendered as ISO strings. Suitable for programmatic consumption and further processing.
+Full data model serialized via `dataclasses.asdict()`, one top-level key per resource type. Datetimes are rendered as ISO strings. Suitable for programmatic consumption and further processing.
+
+Top-level keys, in this order:
+
+| Key | Content |
+|-----|---------|
+| `schema_version` | Version of this JSON layout (`"3.0"`) |
+| `tool_version` | Version of the tool that wrote the report |
+| `tenancy` | Tenancy name, or `null` |
+| `generated` | UTC timestamp, for example `2026-12-02T10:00:00+00:00` |
+| `scan_complete` | `true` when no OCI call failed (only when scan issues are tracked) |
+| `scan_issues` | The failed OCI calls (only when scan issues are tracked) |
+| `costs_status` | Whether cost data is in the report; see below |
+| `exadata_infrastructures` | Exadata infrastructures, with VM clusters, databases and metrics nested |
+| `exascale_vaults` | Exascale storage vaults and their VM clusters |
+| `autonomous_vm_clusters` | Cloud Autonomous VM clusters |
+| `autonomous_databases_serverless` | Serverless Autonomous Databases |
+| `base_db_systems` | Base Database systems, including upgrades and patches |
+| `costs` | `{"by_compartment": [...], "by_resource": [...]}`; both lists are empty unless costs were collected |
+
+Dedicated Autonomous Databases are nested under `autonomous_vm_clusters[].containers[].databases[]`, not listed at the top level.
+
+`costs_status` is one of:
+
+- `not_requested`: `--include-costs` was not passed. In this release it is also reported when `--include-costs` could not run because the tenancy OCID is unknown (a warning is printed on stderr).
+- `included`: `--include-costs` ran and no cost call failed; the cost lists may be empty.
+- `partial`: some cost data was collected, but a cost call failed (see `scan_issues`).
+- `unavailable`: a cost call failed and no cost data was collected.
+
+The 2.x `data` key is gone: use `exadata_infrastructures`. Consumers should check `schema_version`.
 
 ### XLSX (Excel)
 
