@@ -152,5 +152,29 @@ def test_cli_csv_exit_4_has_issue_rows_and_no_cost_call(dbx, monkeypatch, tmp_pa
     [report] = _dicts(s, "REPORT")
     assert report["scan_complete"] == "False"
     assert report["costs_status"] == "not_requested"
+    assert list(s) == dbx.CSV_RECORD_TYPES
+    assert len(s["COST"][1]) == 0
+    assert len(s["RESOURCE_COST"][1]) == 0
     assert len(s["ISSUE"][1]) >= 1
     assert f"{len(s['ISSUE'][1])} issue(s)" in result.stderr
+
+
+def test_formula_like_cells_are_neutralised(dbx):
+    for text in ['=HYPERLINK("http://x","y")', "+1", "@SUM(A1)", "-cmd", "\tx", "\rx"]:
+        assert dbx._csv_cell(text) == "'" + text, repr(text)
+
+
+def test_negative_numbers_are_not_prefixed(dbx):
+    assert dbx._csv_cell("-12.5") == "-12.5"
+    assert dbx._csv_cell(-3) == "-3"
+    assert dbx._csv_cell(-12.5) == "-12.5"
+
+
+def test_issue_message_formula_is_neutralised_in_csv(dbx, tmp_path):
+    log = dbx.ScanIssueLog()
+    log.add(dbx.ScanIssue(service="exadata", operation="op", region="us-ashburn-1",
+                          scope="tenancy", status="403", message="=1+1"))
+    out = _render(dbx, tmp_path, issues=log)
+    s = _sections(out)
+    [issue] = _dicts(s, "ISSUE")
+    assert issue["message"] == "'=1+1"

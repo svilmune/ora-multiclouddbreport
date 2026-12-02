@@ -204,7 +204,7 @@ A4 portrait PDF report matching the HTML colour palette. Includes a branded page
 
 ### CSV
 
-Typed sections, one per record type, in a fixed order. Every section is written even when it has no rows. A section is a header row, its data rows, then a blank row. The header's first cell is `RecordType:<TYPE>`, followed by the column names. Every data row starts with its record type, so the header and its rows have the same length. Cells are all quoted; `None` is an empty cell, dicts and lists are JSON, and numbers are unrounded (except `CAPACITY`). Child rows carry the OCID of their parent in the leading columns, so sections can be joined.
+Typed sections, one per record type, in a fixed order. Every section is written even when it has no rows. A section is a header row followed by its data rows. A blank row separates one section from the next; there is no blank row after the last section. The header's first cell is `RecordType:<TYPE>`, followed by the column names. Every data row starts with its record type, so the header and its rows have the same length. Cells are all quoted; `None` is an empty cell, dicts and lists are JSON, and numbers are unrounded (except `CAPACITY`). Child rows carry the OCID of their parent in the leading columns, so sections can be joined.
 
 | RecordType | Content |
 |------------|---------|
@@ -261,9 +261,9 @@ Dedicated Autonomous Databases are nested under `autonomous_vm_clusters[].contai
 `costs_status` is one of:
 
 - `not_requested`: `--include-costs` was not passed.
-- `included`: cost data was collected without errors.
+- `included`: `--include-costs` ran and no cost call failed; the cost lists may be empty.
 - `partial`: some cost data was collected, but a cost call failed (see `scan_issues`).
-- `unavailable`: costs were requested or a cost call failed, and no cost data was collected.
+- `unavailable`: a cost call failed and no cost data was collected.
 
 The 2.x `data` key is gone: use `exadata_infrastructures`. Consumers should check `schema_version`.
 

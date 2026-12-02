@@ -246,6 +246,7 @@ def test_quiet_csv_still_prints_issue_summary(dbx, monkeypatch, tmp_path):
     assert result.exit_code == 4, result.stderr
     assert "  exadata list_cloud_exadata_infrastructures 403 x1" in result.stderr
     assert "Scan incomplete: 1 issue(s)" in result.stderr
+    assert "SeetheISSUErowsinout.csv." in "".join(result.stderr.split())
     assert "Report written to" not in result.stderr  # other --quiet behaviour unchanged
 
 
@@ -354,6 +355,19 @@ def test_cost_boundary_prints_trimmed_message(dbx, monkeypatch, tmp_path):
     assert result.exit_code == 3, result.stderr
     assert "Costdataunavailable:RuntimeError:" in flat
     assert "x" * 301 not in flat
+
+
+def test_cost_boundary_escapes_markup(dbx, monkeypatch, tmp_path):
+    def boom(*a, **kw):
+        raise RuntimeError("bad [/x] markup")
+
+    result = run_main(monkeypatch, tmp_path, identity=FakeClient(**IDENTITY), db=one_infra_db(),
+                      usage=FakeClient(request_summarized_usages=boom),
+                      args=["--tenancy", "--type", "exadata", "--include-costs",
+                            "--format", "json", "--output", "out.json"])
+    flat = "".join(result.stderr.split())  # Rich wraps stderr at the console width
+    assert result.exit_code == 3, result.stderr
+    assert "bad[/x]markup" in flat
 
 
 def test_exit_4_text_report_goes_to_stdout(dbx, monkeypatch, tmp_path):

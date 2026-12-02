@@ -5029,7 +5029,17 @@ def _csv_cell(value) -> str:
         return ""
     if isinstance(value, (dict, list)):
         return json.dumps(value, sort_keys=True)
-    return str(value)
+    text = str(value)
+    # Spreadsheet formula injection (R19): neutralise cells Excel would evaluate.
+    # A leading "-" is left alone when the cell is a number (negative capacity values).
+    if text.startswith(("=", "+", "@", "\t", "\r")):
+        return "'" + text
+    if text.startswith("-"):
+        try:
+            float(text)
+        except ValueError:
+            return "'" + text
+    return text
 
 
 def render_csv(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
@@ -6982,7 +6992,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         err_console.print("[green]Done.[/green]")
 
     if len(issues) > 0:
-        # Always shown: --quiet must not hide a partial failure (CSV has no issues section).
+        # Always shown: --quiet must not hide a partial failure.
         print_issue_summary(Console(stderr=True, theme=THEME), issues, fmt, output_file)
     sys.exit(exit_code_for(issues, total))
 

@@ -150,3 +150,6 @@ def test_cli_json_without_costs_flag_makes_no_cost_call(dbx, monkeypatch, tmp_pa
     assert result.exit_code == 0, result.stderr
     data = json.loads((tmp_path / "out.json").read_text())
     assert data["costs_status"] == "not_requested"
+    for key in INVENTORY_KEYS[1:]:
+        assert data[key] == [], key
+    assert data["costs"] == {"by_compartment": [], "by_resource": []}
