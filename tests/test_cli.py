@@ -218,7 +218,7 @@ def test_per_compartment_denials_do_not_warn(dbx, monkeypatch, tmp_path, caplog)
     assert "WARNING:" not in result.stderr
 
 
-def test_csv_run_prints_summary_and_csv_pointer(dbx, monkeypatch, tmp_path):
+def test_csv_run_prints_summary_and_issue_rows_pointer(dbx, monkeypatch, tmp_path):
     from fakes import service_error
     ident = FakeClient(**IDENTITY, list_compartments=lambda *a, **kw: ok([
         SimpleNamespace(id="c-denied", name="denied")]))
@@ -233,8 +233,7 @@ def test_csv_run_prints_summary_and_csv_pointer(dbx, monkeypatch, tmp_path):
                             "--output", "out.csv"])
     assert result.exit_code == 3, result.stderr
     assert "  exadata list_cloud_exadata_infrastructures 403 x1" in result.stderr
-    assert ("Scan incomplete: 1 issue(s). CSV output does not include scan issues yet; "
-            "use --format json or xlsx for the full list.") in result.stderr
+    assert "Scan incomplete: 1 issue(s). See the ISSUE rows in out.csv." in result.stderr
     assert "See the Scan issues section" not in result.stderr
 
 

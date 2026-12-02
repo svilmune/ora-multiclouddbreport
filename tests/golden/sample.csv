@@ -1,33 +1,113 @@
-# Exadata Cloud Deployment Report - CSV Export
-# Generated: <TS>
-# Tenancy: example-tenancy
-# RecordType column identifies the row type.
-# INFRA / NOTE / CAPACITY / MAINTENANCE / VM_CLUSTER / VM_UPDATE / DB_NODE / DB_HOME / DATABASE / PDB
-"RecordType","Col1","Col2","Col3","Col4","Col5","Col6","Col7","Col8","Col9","Col10","Col11","Col12","Col13","Col14","Col15","Col16","Col17","Col18","Col19","Col20","Col21"
-"INFRA","exa-infra-01","Exadata.X9M","2025-01-10","2","248","3","192","23.1.20.0.0.240101","admin@example.com","example-compartment","23.1.20.0.0.240101","23.1.20.0.0.240101","23.1.20.0.0.240101","AD-1","N/A"
-"NOTE","exa-infra-01","Sample infrastructure for tests"
-"MAINTENANCE","exa-infra-01","NEXT","Quarterly maintenance","2026-07-15 02:00","SCHEDULED","QUARTERLY","ROLLING","SCHEDULED","23.1.25.0.0","23.1.25.0.0"
-"MAINTENANCE","exa-infra-01","LAST","Previous quarterly maintenance","2026-04-15 02:00","SCHEDULED","QUARTERLY","ROLLING","SUCCEEDED","23.1.20.0.0","23.1.20.0.0"
-"CAPACITY","exa-infra-01","ECPU","248","128","120","2880","2880","0","1600","800","800","192","80","112"
-"VM_CLUSTER","exa-vmc-01","23.1.20.0.0.240101","AVAILABLE","64","1440","LICENSE_INCLUDED","80","scan01.example.com","203.0.113.11, 203.0.113.12","1521","2484","N/A","exa-vmc-01","40","client-subnet","192.0.2.0/24","backup-subnet","198.51.100.0/24","19.22.0.0.0","2025-01-15","AD-1","N/A","N/A","AZURE","ORACLE_MANAGED"
-"VM_UPDATE","exa-vmc-01","GI_PATCH","19.27.0.0.0","Jan 2026 GI release update","2026-01-20","AVAILABLE"
-"VM_UPDATE","exa-vmc-01","OS_UPDATE","24.1.5.0.0","OS update","2026-02-10","AVAILABLE"
-"DB_NODE","exa-vmc-01","exa-node-11","192.0.2.11","198.51.100.11","AVAILABLE","32","720","200","FAULT-DOMAIN-1"
-"DB_NODE","exa-vmc-01","exa-node-12","192.0.2.12","198.51.100.12","AVAILABLE","32","720","200","FAULT-DOMAIN-2"
-"DB_HOME","exa-vmc-01","dbhome1","19.22.0.0.0"
-"DATABASE","exa-vmc-01","dbhome1","DBONE","DBONE_unq","AVAILABLE","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","{""cdbDefault"": ""db01.example.com:1521/DBONE_unq.example.com""}","N/A","N/A","N/A"
-"PDB","exa-vmc-01","dbhome1","DBONE","DBONE_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
-"PDB","exa-vmc-01","dbhome1","DBONE","DBONE_PDB2","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
-"DATABASE","exa-vmc-01","dbhome1","DBTWO","DBTWO_unq","AVAILABLE","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","{""cdbDefault"": ""db02.example.com:1521/DBTWO_unq.example.com""}","N/A","N/A","N/A"
-"PDB","exa-vmc-01","dbhome1","DBTWO","DBTWO_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
-"PDB","exa-vmc-01","dbhome1","DBTWO","DBTWO_PDB2","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
-"VM_CLUSTER","exa-vmc-02","23.1.20.0.0.240101","AVAILABLE","64","1440","LICENSE_INCLUDED","80","scan02.example.com","203.0.113.21, 203.0.113.22","1521","2484","N/A","exa-vmc-02","40","client-subnet","192.0.2.0/24","backup-subnet","198.51.100.0/24","19.22.0.0.0","2025-01-15","AD-1","N/A","N/A","OCI (native)","ORACLE_MANAGED"
-"DB_NODE","exa-vmc-02","exa-node-21","192.0.2.21","198.51.100.21","AVAILABLE","32","720","200","FAULT-DOMAIN-1"
-"DB_NODE","exa-vmc-02","exa-node-22","192.0.2.22","198.51.100.22","AVAILABLE","32","720","200","FAULT-DOMAIN-2"
-"DB_HOME","exa-vmc-02","dbhome2","19.22.0.0.0"
-"DATABASE","exa-vmc-02","dbhome2","DBTHREE","DBTHREE_unq","FAILED","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","{""cdbDefault"": ""db03.example.com:1521/DBTHREE_unq.example.com""}","N/A","N/A","N/A"
-"PDB","exa-vmc-02","dbhome2","DBTHREE","DBTHREE_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
-"PDB","exa-vmc-02","dbhome2","DBTHREE","DBTHREE_PDB2","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
-"DATABASE","exa-vmc-02","dbhome2","DBFOUR","DBFOUR_unq","AVAILABLE","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","{""cdbDefault"": ""db04.example.com:1521/DBFOUR_unq.example.com""}","N/A","N/A","N/A"
-"PDB","exa-vmc-02","dbhome2","DBFOUR","DBFOUR_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
-"PDB","exa-vmc-02","dbhome2","DBFOUR","DBFOUR_PDB2","FAILED","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"RecordType:REPORT","schema_version","tool_version","tenancy","generated","scan_complete","costs_status"
+"REPORT","3.0","0.0.test","example-tenancy","<TS>","True","included"
+
+"RecordType:INFRA","name","region","infra_id","compartment_id","compartment_name","shape","compute_count","max_cpu_count","storage_count","storage_size_tb","storage_server_version","customer_contacts","time_created","cpu_count","compute_model","memory_size_in_gbs","max_memory_in_gbs","db_node_storage_size_in_gbs","max_db_node_storage_in_gbs","db_server_version","monthly_db_server_version","monthly_storage_server_version","availability_domain","subscription_id","notes"
+"INFRA","exa-infra-01","us-ashburn-1","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","ocid1.compartment.oc1.iad.example0001","example-compartment","Exadata.X9M","2","248","3","192","23.1.20.0.0.240101","admin@example.com","2025-01-10","128","ECPU","2880","2880","800","1600","23.1.20.0.0.240101","23.1.20.0.0.240101","23.1.20.0.0.240101","AD-1","N/A","Sample infrastructure for tests"
+
+"RecordType:MAINTENANCE","infra_id","window","display_name","time_scheduled","maintenance_type","maintenance_subtype","patching_mode","lifecycle_state","target_db_server_version","target_storage_server_version"
+"MAINTENANCE","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","NEXT","Quarterly maintenance","2026-07-15 02:00","SCHEDULED","QUARTERLY","ROLLING","SCHEDULED","23.1.25.0.0","23.1.25.0.0"
+"MAINTENANCE","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","LAST","Previous quarterly maintenance","2026-04-15 02:00","SCHEDULED","QUARTERLY","ROLLING","SUCCEEDED","23.1.20.0.0","23.1.20.0.0"
+
+"RecordType:CAPACITY","infra_id","cpu_label","total_cpu","used_cpu","avail_cpu","total_mem_gb","used_mem_gb","avail_mem_gb","total_local_gb","used_local_gb","avail_local_gb","total_asm_tb","used_asm_tb","avail_asm_tb","capacity_note"
+"CAPACITY","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","ECPU","248","128","120","2880","2880","0","1600","800","800","192","80","112",""
+
+"RecordType:VM_CLUSTER","infra_id","name","vm_cluster_id","compartment_id","system_version","lifecycle_state","cpu_core_count","memory_gb","license_model","data_storage_pct","scan_dns_name","scan_ips","scan_port","scan_tls_port","nsg_ids","cluster_hostname","cluster_storage_size_tb","gi_version","time_created","ocpu_count","node_count","db_node_storage_size_in_gbs","compute_model","availability_domain","zone_id","subscription_id","cloud_providers","tde_key_store_type","updates_unavailable","client_subnet_name","client_subnet_cidr_block","backup_subnet_name","backup_subnet_cidr_block"
+"VM_CLUSTER","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","exa-vmc-01","ocid1.cloudvmcluster.oc1.iad.example0001","ocid1.compartment.oc1.iad.example0001","23.1.20.0.0.240101","AVAILABLE","64","1440","LICENSE_INCLUDED","80","scan01.example.com","203.0.113.11, 203.0.113.12","1521","2484","N/A","exa-vmc-01","40","19.22.0.0.0","2025-01-15","64","2","400","ECPU","AD-1","N/A","N/A","AZURE","ORACLE_MANAGED","False","client-subnet","192.0.2.0/24","backup-subnet","198.51.100.0/24"
+"VM_CLUSTER","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","exa-vmc-02","ocid1.cloudvmcluster.oc1.iad.example0002","ocid1.compartment.oc1.iad.example0001","23.1.20.0.0.240101","AVAILABLE","64","1440","LICENSE_INCLUDED","80","scan02.example.com","203.0.113.21, 203.0.113.22","1521","2484","N/A","exa-vmc-02","40","19.22.0.0.0","2025-01-15","64","2","400","ECPU","AD-1","N/A","N/A","OCI (native)","ORACLE_MANAGED","False","client-subnet","192.0.2.0/24","backup-subnet","198.51.100.0/24"
+
+"RecordType:VM_UPDATE","vm_cluster_id","description","version","update_type","time_released","lifecycle_state"
+"VM_UPDATE","ocid1.cloudvmcluster.oc1.iad.example0001","Jan 2026 GI release update","19.27.0.0.0","GI_PATCH","2026-01-20","AVAILABLE"
+"VM_UPDATE","ocid1.cloudvmcluster.oc1.iad.example0001","OS update","24.1.5.0.0","OS_UPDATE","2026-02-10","AVAILABLE"
+
+"RecordType:DB_NODE","vm_cluster_id","hostname","client_ip","backup_ip","lifecycle_state","memory_size_in_gbs","db_node_storage_size_in_gbs","cpu_core_count","fault_domain"
+"DB_NODE","ocid1.cloudvmcluster.oc1.iad.example0001","exa-node-11","192.0.2.11","198.51.100.11","AVAILABLE","720","200","32","FAULT-DOMAIN-1"
+"DB_NODE","ocid1.cloudvmcluster.oc1.iad.example0001","exa-node-12","192.0.2.12","198.51.100.12","AVAILABLE","720","200","32","FAULT-DOMAIN-2"
+"DB_NODE","ocid1.cloudvmcluster.oc1.iad.example0002","exa-node-21","192.0.2.21","198.51.100.21","AVAILABLE","720","200","32","FAULT-DOMAIN-1"
+"DB_NODE","ocid1.cloudvmcluster.oc1.iad.example0002","exa-node-22","192.0.2.22","198.51.100.22","AVAILABLE","720","200","32","FAULT-DOMAIN-2"
+
+"RecordType:EXASCALE_VAULT","name","region","vault_id","compartment_id","compartment_name","availability_domain","lifecycle_state","total_storage_gb","free_storage_gb","vm_cluster_count","time_created"
+"EXASCALE_VAULT","exs-vault-01","us-ashburn-1","ocid1.exascalestoragevault.oc1.iad.example0001","ocid1.compartment.oc1.iad.example0001","example-compartment","AD-1","AVAILABLE","10240","7168","1","2025-02-20"
+
+"RecordType:EXASCALE_VM_CLUSTER","name","vm_cluster_id","compartment_id","compartment_name","vault_id","lifecycle_state","cpu_core_count","memory_gb","node_count","gi_version","system_version","time_created"
+"EXASCALE_VM_CLUSTER","exs-vmc-01","ocid1.exascalevmcluster.oc1.iad.example0001","ocid1.compartment.oc1.iad.example0001","example-compartment","ocid1.exascalestoragevault.oc1.iad.example0001","AVAILABLE","16","360","2","23.4.0.0.0","23.1.20.0.0","2025-03-01"
+
+"RecordType:AVM_CLUSTER","name","region","avm_cluster_id","compartment_id","compartment_name","exadata_infra_id","lifecycle_state","cpu_core_count","memory_size_in_gbs","available_cpus","time_created"
+"AVM_CLUSTER","avm-cluster-01","us-ashburn-1","ocid1.cloudautonomousvmcluster.oc1.iad.example0001","ocid1.compartment.oc1.iad.example0001","example-compartment","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","AVAILABLE","32","330","24","2025-03-10"
+
+"RecordType:ACD","name","container_id","compartment_id","compartment_name","lifecycle_state","db_version","compute_model","available_cpus","total_cpus","time_created","avm_cluster_id"
+"ACD","acd-01","ocid1.autonomouscontainerdatabase.oc1.iad.example0001","ocid1.compartment.oc1.iad.example0001","example-compartment","AVAILABLE","19.22.0.1","ECPU","24","32","2025-03-15","ocid1.cloudautonomousvmcluster.oc1.iad.example0001"
+
+"RecordType:ADB","name","region","db_id","db_name","compartment_id","compartment_name","db_workload","lifecycle_state","db_version","cpu_core_count","compute_count","compute_model","data_storage_size_in_tbs","allocated_storage_tbs","is_auto_scaling_enabled","is_auto_scaling_for_storage_enabled","is_dedicated","license_model","backup_retention_days","backup_destination","subnet_id","subnet_name","private_endpoint","private_endpoint_ip","is_mtls_connection_required","is_access_control_enabled","maintenance_schedule_type","time_maintenance_begin","time_maintenance_end","data_safe_status","encryption_type","character_set","open_mode","availability_domain","scheduled_operations","connection_strings","db_tools","time_created","container_id"
+"ADB","adb-serverless-01","us-phoenix-1","ocid1.autonomousdatabase.oc1.phx.example0002","ADBSRV01","ocid1.compartment.oc1.phx.example0002","example-phx-compartment","DW","AVAILABLE","23ai","2","4","ECPU","2","1","True","True","False","LICENSE_INCLUDED","60","OBJECT_STORE","","N/A","N/A","N/A","True","True","EARLY","N/A","N/A","NOT_REGISTERED","ORACLE_MANAGED","AL32UTF8","READ_WRITE","AD-2","[{""day"": ""MONDAY"", ""start"": ""08:00"", ""stop"": ""18:00""}]","{""low"": ""adb-srv-low.example.com:1522/adbsrv01_low.example.com""}","{""APEX"": {""status"": ""ENABLED"", ""url"": ""https://adb-srv.example.com/ords/apex""}}","2025-05-01",""
+"ADB","adb-dedicated-01","us-ashburn-1","ocid1.autonomousdatabase.oc1.iad.example0001","ADBDED01","ocid1.compartment.oc1.iad.example0001","example-compartment","OLTP","AVAILABLE","19c","2","8","ECPU","1","0.5","False","False","True","LICENSE_INCLUDED","30","OBJECT_STORE","","adb-subnet","adb-ded.example.com","192.0.2.50","True","False","REGULAR","N/A","N/A","REGISTERED","ORACLE_MANAGED","AL32UTF8","READ_WRITE","AD-1","[]","{""high"": ""adb-ded-high.example.com:1522/adbded01_high.example.com""}","{}","2025-04-01","ocid1.autonomouscontainerdatabase.oc1.iad.example0001"
+
+"RecordType:BASEDB_SYSTEM","name","region","system_id","compartment_id","compartment_name","shape","lifecycle_state","availability_domain","cpu_core_count","memory_size_in_gbs","node_count","hostname","domain","scan_dns_name","database_edition","license_model","data_storage_size_in_gbs","reco_storage_size_in_gbs","time_zone","storage_volume_performance_mode","subnet_name","maintenance_preference","maintenance_patching_mode","maintenance_window_schedule","time_created"
+"BASEDB_SYSTEM","basedb-01","us-ashburn-1","ocid1.dbsystem.oc1.iad.example0001","ocid1.compartment.oc1.iad.example0001","example-compartment","VM.Standard.E4.Flex","AVAILABLE","AD-1","4","64","1","basedb01","example.com","N/A","ENTERPRISE_EDITION_EXTREME_PERFORMANCE","LICENSE_INCLUDED","256","256","UTC","BALANCED","base-subnet","NO_PREFERENCE","ROLLING","N/A","2025-06-01"
+
+"RecordType:BASEDB_NODE","system_id","hostname","lifecycle_state","fault_domain","cpu_core_count","memory_size_in_gbs","ip_address","backup_ip_address","software_storage_gb"
+"BASEDB_NODE","ocid1.dbsystem.oc1.iad.example0001","basedb01.example.com","AVAILABLE","FAULT-DOMAIN-1","4","64","203.0.113.60","198.51.100.60","60"
+
+"RecordType:BASEDB_PATCH","system_id","version","description","patch_type","last_action","available_actions","time_released"
+"BASEDB_PATCH","ocid1.dbsystem.oc1.iad.example0001","19.27.0.0.0","Jan 2026 release update","DB","N/A","APPLY, PRECHECK","2026-01-20"
+
+"RecordType:BASEDB_PATCH_HISTORY","system_id","patch_id","patch_type","description","action","lifecycle_state","time_started","time_ended"
+"BASEDB_PATCH_HISTORY","ocid1.dbsystem.oc1.iad.example0001","ocid1.dbpatch.oc1.iad.example0001","DB","Oct 2025 release update","APPLY","SUCCEEDED","2025-10-20 01:00","2025-10-20 01:45"
+
+"RecordType:BASEDB_UPGRADE","system_id","component","os_version","gi_version"
+"BASEDB_UPGRADE","ocid1.dbsystem.oc1.iad.example0001","GI","N/A","23.4.0.0.0"
+
+"RecordType:BASEDB_UPGRADE_HISTORY","system_id","action","lifecycle_state","time_started","time_ended"
+"BASEDB_UPGRADE_HISTORY","ocid1.dbsystem.oc1.iad.example0001","PRECHECK","SUCCEEDED","2025-11-01 01:00","2025-11-01 01:20"
+
+"RecordType:DB_HOME","parent_type","parent_id","name","db_version"
+"DB_HOME","VM_CLUSTER","ocid1.cloudvmcluster.oc1.iad.example0001","dbhome1","19.22.0.0.0"
+"DB_HOME","VM_CLUSTER","ocid1.cloudvmcluster.oc1.iad.example0002","dbhome2","19.22.0.0.0"
+"DB_HOME","EXASCALE_VM_CLUSTER","ocid1.exascalevmcluster.oc1.iad.example0001","exs-dbhome1","23.4.0.0.0"
+"DB_HOME","BASEDB_SYSTEM","ocid1.dbsystem.oc1.iad.example0001","base-dbhome1","19.22.0.0.0"
+
+"RecordType:DATABASE","parent_type","parent_id","db_home_name","name","db_id","db_unique_name","lifecycle_state","character_set","dg_role","dg_protection_mode","dg_transport_type","dg_apply_lag","encryption","backup_enabled","full_backup_day","backup_window","full_backup_window","recovery_window_days","backup_destination","data_storage_gb","reco_storage_gb","redo_storage_gb","connection_strings"
+"DATABASE","VM_CLUSTER","ocid1.cloudvmcluster.oc1.iad.example0001","dbhome1","DBONE","ocid1.database.oc1.iad.example0001","DBONE_unq","AVAILABLE","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","N/A","N/A","N/A","{""cdbDefault"": ""db01.example.com:1521/DBONE_unq.example.com""}"
+"DATABASE","VM_CLUSTER","ocid1.cloudvmcluster.oc1.iad.example0001","dbhome1","DBTWO","ocid1.database.oc1.iad.example0002","DBTWO_unq","AVAILABLE","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","N/A","N/A","N/A","{""cdbDefault"": ""db02.example.com:1521/DBTWO_unq.example.com""}"
+"DATABASE","VM_CLUSTER","ocid1.cloudvmcluster.oc1.iad.example0002","dbhome2","DBTHREE","ocid1.database.oc1.iad.example0003","DBTHREE_unq","FAILED","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","N/A","N/A","N/A","{""cdbDefault"": ""db03.example.com:1521/DBTHREE_unq.example.com""}"
+"DATABASE","VM_CLUSTER","ocid1.cloudvmcluster.oc1.iad.example0002","dbhome2","DBFOUR","ocid1.database.oc1.iad.example0004","DBFOUR_unq","AVAILABLE","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","N/A","N/A","N/A","{""cdbDefault"": ""db04.example.com:1521/DBFOUR_unq.example.com""}"
+"DATABASE","EXASCALE_VM_CLUSTER","ocid1.exascalevmcluster.oc1.iad.example0001","exs-dbhome1","EXSDB","ocid1.database.oc1.iad.example0005","EXSDB_unq","AVAILABLE","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","N/A","N/A","N/A","{""cdbDefault"": ""db05.example.com:1521/EXSDB_unq.example.com""}"
+"DATABASE","BASEDB_SYSTEM","ocid1.dbsystem.oc1.iad.example0001","base-dbhome1","BASEDB","ocid1.database.oc1.iad.example0006","BASEDB_unq","AVAILABLE","AL32UTF8 / AL16UTF16","PRIMARY","MAXIMUM_PERFORMANCE","ASYNC","0 seconds","Oracle-managed","True","SUNDAY","SLOT_TWO","SLOT_THREE","30","OBJECT_STORE","N/A","N/A","N/A","{""cdbDefault"": ""db06.example.com:1521/BASEDB_unq.example.com""}"
+
+"RecordType:PDB","db_id","name","lifecycle_state","open_mode","is_restricted","node_open_modes","encryption","connection_strings"
+"PDB","ocid1.database.oc1.iad.example0001","DBONE_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0001","DBONE_PDB2","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0002","DBTWO_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0002","DBTWO_PDB2","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0003","DBTHREE_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0003","DBTHREE_PDB2","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0004","DBFOUR_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0004","DBFOUR_PDB2","FAILED","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0005","EXSDB_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0005","EXSDB_PDB2","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0006","BASEDB_PDB1","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+"PDB","ocid1.database.oc1.iad.example0006","BASEDB_PDB2","AVAILABLE","READ WRITE","False","READ WRITE","Oracle-managed","{}"
+
+"RecordType:METRICS","resource_type","resource_id","resource_name","avg_cpu_pct","max_cpu_pct","avg_mem_pct","max_mem_pct","avg_storage_pct","max_storage_gb"
+"METRICS","VM_CLUSTER","ocid1.cloudvmcluster.oc1.iad.example0002","exa-vmc-02","42.5","88.0","61.2","79.9","55.0","20480.0"
+"METRICS","ADB","ocid1.autonomousdatabase.oc1.phx.example0002","adb-serverless-01","12.5","47.0","","","33.3","512.0"
+"METRICS","BASEDB_SYSTEM","ocid1.dbsystem.oc1.iad.example0001","basedb-01","8.0","30.5","","","44.0","210.0"
+
+"RecordType:COST","compartment_id","compartment_name","sku_part_number","sku_name","service","cost_daily","cost_30d","currency"
+"COST","ocid1.compartment.oc1.iad.example0001","example-compartment","B90777","Exadata Cloud Infrastructure - ECPU","DATABASE","12.34","370.2","USD"
+"COST","ocid1.compartment.oc1.iad.example0001","example-compartment","B90778","Exadata Storage Server","DATABASE","2.5","75.0","USD"
+
+"RecordType:RESOURCE_COST","resource_id","window","category","amount","currency"
+"RESOURCE_COST","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","daily","Infrastructure","10.0","USD"
+"RESOURCE_COST","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","daily","Storage","2.5","USD"
+"RESOURCE_COST","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","daily","Database/OCPUs","0.0","USD"
+"RESOURCE_COST","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","30d","Infrastructure","300.0","USD"
+"RESOURCE_COST","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","30d","Storage","75.0","USD"
+"RESOURCE_COST","ocid1.cloudexadatainfrastructure.oc1.iad.example0001","30d","Database/OCPUs","0.0","USD"
+"RESOURCE_COST","ocid1.cloudvmcluster.oc1.iad.example0001","daily","Infrastructure","0.0","USD"
+"RESOURCE_COST","ocid1.cloudvmcluster.oc1.iad.example0001","daily","Storage","0.0","USD"
+"RESOURCE_COST","ocid1.cloudvmcluster.oc1.iad.example0001","daily","Database/OCPUs","2.34","USD"
+"RESOURCE_COST","ocid1.cloudvmcluster.oc1.iad.example0001","30d","Infrastructure","0.0","USD"
+"RESOURCE_COST","ocid1.cloudvmcluster.oc1.iad.example0001","30d","Storage","0.0","USD"
+"RESOURCE_COST","ocid1.cloudvmcluster.oc1.iad.example0001","30d","Database/OCPUs","70.2","USD"
+
+"RecordType:ISSUE","service","operation","region","scope","status","message"

@@ -104,11 +104,11 @@ The report lists the OCI calls that failed (denied, missing or timed-out), or sa
 - text, HTML and PDF: a **Scan issues** section, shown first;
 - JSON: the `scan_complete` and `scan_issues` keys;
 - XLSX: a `Scan Issues` sheet;
-- CSV: not yet; it gets the list in a later release. Use `--format json` or `xlsx` for the full list.
+- CSV: `ISSUE` rows, and `scan_complete` in the `REPORT` row.
 
 When issues exist, a grouped summary (at most 10 rows) is also printed to stderr, even with `--quiet`.
 
-On exit 4 the requested report is still written, holding the scan issues and an empty inventory (except CSV, see above). A scan that finds no resources and has no issues exits 0 without writing a report ("No database resources found.").
+On exit 4 the requested report is still written, holding the scan issues and an empty inventory. A scan that finds no resources and has no issues exits 0 without writing a report ("No database resources found.").
 
 ### Options
 
@@ -204,19 +204,35 @@ A4 portrait PDF report matching the HTML colour palette. Includes a branded page
 
 ### CSV
 
-Flat record-oriented format with a `RecordType` discriminator in column 1:
+Typed sections, one per record type, in a fixed order. Every section is written even when it has no rows. A section is a header row, its data rows, then a blank row. The header's first cell is `RecordType:<TYPE>`, followed by the column names. Every data row starts with its record type, so the header and its rows have the same length. Cells are all quoted; `None` is an empty cell, dicts and lists are JSON, and numbers are unrounded (except `CAPACITY`). Child rows carry the OCID of their parent in the leading columns, so sections can be joined.
 
 | RecordType | Content |
 |------------|---------|
-| `INFRA` | Infrastructure details (name, shape, compute/storage counts, versions) |
-| `CAPACITY` | CPU, memory, storage capacity (total/used/available) |
-| `MAINTENANCE` | Next/last maintenance window details |
-| `VM_CLUSTER` | VM cluster configuration (SCAN, subnets, NSGs, versions, licensing) |
-| `VM_UPDATE` | Available OS/GI updates per VM cluster |
-| `DB_NODE` | DB node details per VM cluster |
-| `DB_HOME` | DB home name and version |
-| `DATABASE` | Database details including connection strings (JSON) |
-| `PDB` | Pluggable database details including connection strings (JSON) |
+| `REPORT` | One row: `schema_version`, `tool_version`, `tenancy`, `generated`, `scan_complete` (empty without a scan issue log), `costs_status` |
+| `INFRA` | Exadata infrastructure details |
+| `MAINTENANCE` | Next and last maintenance, per `infra_id` (`window` is `NEXT` or `LAST`) |
+| `CAPACITY` | CPU, memory and storage capacity (total/used/available), per `infra_id` |
+| `VM_CLUSTER` | VM clusters per `infra_id`, with the client and backup subnet name and CIDR |
+| `VM_UPDATE` | Available OS/GI updates, per `vm_cluster_id` |
+| `DB_NODE` | DB nodes, per `vm_cluster_id` |
+| `EXASCALE_VAULT` | Exascale storage vaults |
+| `EXASCALE_VM_CLUSTER` | Exascale VM clusters |
+| `AVM_CLUSTER` | Autonomous VM clusters |
+| `ACD` | Autonomous Container Databases (`avm_cluster_id` points to `AVM_CLUSTER`) |
+| `ADB` | Autonomous databases: serverless first, then dedicated (`container_id` points to `ACD`) |
+| `BASEDB_SYSTEM` | Base Database systems |
+| `BASEDB_NODE` | Base DB nodes, per `system_id` |
+| `BASEDB_PATCH` | Available Base DB patches, per `system_id` |
+| `BASEDB_PATCH_HISTORY` | Base DB patch history, per `system_id` |
+| `BASEDB_UPGRADE` | Available Base DB upgrades, per `system_id` |
+| `BASEDB_UPGRADE_HISTORY` | Base DB upgrade history, per `system_id` |
+| `DB_HOME` | DB homes; `parent_type` is `VM_CLUSTER`, `EXASCALE_VM_CLUSTER` or `BASEDB_SYSTEM`, and `parent_id` its OCID |
+| `DATABASE` | Databases, with `parent_type`, `parent_id`, `db_home_name` and connection strings (JSON) |
+| `PDB` | Pluggable databases, per `db_id` |
+| `METRICS` | 7-day CPU/memory/storage metrics (`resource_type` is `VM_CLUSTER`, `ADB` or `BASEDB_SYSTEM`) |
+| `COST` | Cost per SKU and compartment (with `--include-costs`) |
+| `RESOURCE_COST` | Cost per resource, window (`daily`, `30d`) and category (with `--include-costs`) |
+| `ISSUE` | Scan issues; written only when a scan ran |
 
 ### JSON
 

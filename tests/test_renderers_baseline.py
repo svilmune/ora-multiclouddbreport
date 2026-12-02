@@ -26,6 +26,7 @@ def test_normalise_removes_volatile_values():
         "Oracle Database Cloud Report  \u2014  <TS>"
     assert normalise('"generated": "30-Nov-2026 17:31:02"') == '"generated": "<TS>"'
     assert normalise('"generated": "2026-12-02T10:00:00+00:00"') == '"generated": "<TS>"'
+    assert normalise('"x","2026-12-02T10:00:00+00:00","y"') == '"x","<TS>","y"'
     assert normalise("<span>Version 2.2</span>") == "<span>Version <VER></span>"
 
 
@@ -54,7 +55,9 @@ def test_render_matches_golden(dbx, monkeypatch, tmp_path, fmt, ext):
         dbx.render_html(*args, str(out), tenancy_name=tenancy,
                         cost_map=cost_map, resource_cost_map=resource_cost_map)
     elif fmt == "csv":
-        dbx.render_csv(*args, str(out), tenancy_name=tenancy)
+        monkeypatch.setattr(dbx, "VERSION", "0.0.test")
+        dbx.render_csv(*args, str(out), tenancy_name=tenancy, issues=dbx.ScanIssueLog(),
+                       cost_map=cost_map, resource_cost_map=resource_cost_map)
     else:
         monkeypatch.setattr(dbx, "VERSION", "0.0.test")
         dbx.render_json(*args, str(out), tenancy_name=tenancy, issues=dbx.ScanIssueLog(),
