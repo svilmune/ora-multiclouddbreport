@@ -124,7 +124,7 @@ On exit 4 the requested report is still written, holding the scan issues and an 
 | `--output PATH` | Write output to file; relative paths only. Auto-generated for html/csv/json/xlsx/pdf if omitted |
 | `--nodbinfo` | Skip DB Home, Database, and PDB collection |
 | `--include-metrics` | Fetch 7-day avg/peak CPU, Memory, and Storage metrics from OCI Monitoring. Adds a Metrics sheet to XLSX and highlighted panels to text/HTML output. Requires `read metrics` IAM permission. Slower — one API call per metric per resource. |
-| `--include-costs` | Fetch daily and 30-day billing cost per DB SKU from OCI Usage API. Adds a Cost Summary section to text/HTML output (grouped by compartment, with infrastructure membership) and a Costs sheet to XLSX. Requires `read usage-reports` IAM permission. |
+| `--include-costs` | Fetch daily and 30-day billing cost per DB SKU from OCI Usage API. Adds a Cost Summary section to text/HTML output (grouped by compartment, with infrastructure membership) a Costs sheet to XLSX, the `costs` block to JSON and `COST`/`RESOURCE_COST` rows to CSV. Requires `read usage-reports` IAM permission. |
 | `--show-terminated` | Include TERMINATED resources in output (default: TERMINATED resources are hidden) |
 | `--profile TEXT` | OCI config profile name (default: `DEFAULT`) |
 | `--auth [config\|instance_principal\|resource_principal]` | Authentication method (default: `config`) |
@@ -204,7 +204,7 @@ A4 portrait PDF report matching the HTML colour palette. Includes a branded page
 
 ### CSV
 
-Typed sections, one per record type, in a fixed order. Every section is written even when it has no rows. A section is a header row followed by its data rows. A blank row separates one section from the next; there is no blank row after the last section. The header's first cell is `RecordType:<TYPE>`, followed by the column names. Every data row starts with its record type, so the header and its rows have the same length. Cells are all quoted; `None` is an empty cell, dicts and lists are JSON, and numbers are unrounded (except `CAPACITY`). Child rows carry the OCID of their parent in the leading columns, so sections can be joined.
+Typed sections, one per record type, in a fixed order. Every section is written even when it has no rows. A section is a header row followed by its data rows. A blank row separates one section from the next; there is no blank row after the last section. The header's first cell is `RecordType:<TYPE>`, followed by the column names. Every data row starts with its record type, so the header and its rows have the same length. Cells are all quoted; `None` is an empty cell, dicts and lists are JSON, and numbers are unrounded. `CAPACITY` cells are display-formatted like the other reports (rounded, `N/A` for unknown values). To stop spreadsheets evaluating OCI text as a formula, a cell that starts with `=`, `+`, `@`, a tab or a carriage return, or with `-` and is not a number, gets a leading `'` (for example a time zone `+05:30` is written `'+05:30`); strip it when reading the CSV programmatically, or use the JSON, which keeps raw values. Child rows carry the OCID of their parent in the leading columns, so sections can be joined.
 
 | RecordType | Content |
 |------------|---------|
@@ -260,7 +260,7 @@ Dedicated Autonomous Databases are nested under `autonomous_vm_clusters[].contai
 
 `costs_status` is one of:
 
-- `not_requested`: `--include-costs` was not passed.
+- `not_requested`: `--include-costs` was not passed. In this release it is also reported when `--include-costs` could not run because the tenancy OCID is unknown (a warning is printed on stderr).
 - `included`: `--include-costs` ran and no cost call failed; the cost lists may be empty.
 - `partial`: some cost data was collected, but a cost call failed (see `scan_issues`).
 - `unavailable`: a cost call failed and no cost data was collected.

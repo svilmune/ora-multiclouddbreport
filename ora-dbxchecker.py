@@ -6716,7 +6716,7 @@ def render_pdf(infras, exascale_vaults, avm_clusters, adb_serverless, base_syste
 @click.option("--include-metrics", "include_metrics", is_flag=True, default=False,
               help="Fetch 7-day CPU/Memory/Storage usage metrics (slower; requires Monitoring read access).")
 @click.option("--include-costs", "include_costs", is_flag=True, default=False,
-              help="Fetch daily and 30-day DB cost per SKU from OCI Usage API. Adds a Cost Summary section to text/HTML and a Costs sheet to XLSX. Requires 'read usage-reports' IAM permission.")
+              help="Fetch daily and 30-day DB cost per SKU from OCI Usage API. Adds a Cost Summary section to text/HTML, a Costs sheet to XLSX, the costs block to JSON and COST/RESOURCE_COST rows to CSV. Requires 'read usage-reports' IAM permission.")
 @click.option("--show-terminated", "show_terminated", is_flag=True, default=False,
               help="Include TERMINATED resources in output (default: hidden).")
 @click.option("--theme", "html_theme", type=click.Choice(["dark", "light"], case_sensitive=False),
