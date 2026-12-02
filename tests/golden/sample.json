@@ -1,7 +1,12 @@
 {
+  "schema_version": "3.0",
+  "tool_version": "0.0.test",
   "tenancy": "example-tenancy",
   "generated": "<TS>",
-  "data": [
+  "scan_complete": true,
+  "scan_issues": [],
+  "costs_status": "included",
+  "exadata_infrastructures": [
     {
       "name": "exa-infra-01",
       "region": "us-ashburn-1",
@@ -389,5 +394,419 @@
       ],
       "notes": "Sample infrastructure for tests"
     }
-  ]
+  ],
+  "exascale_vaults": [
+    {
+      "name": "exs-vault-01",
+      "region": "us-ashburn-1",
+      "vault_id": "ocid1.exascalestoragevault.oc1.iad.example0001",
+      "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+      "compartment_name": "example-compartment",
+      "availability_domain": "AD-1",
+      "lifecycle_state": "AVAILABLE",
+      "total_storage_gb": "10240",
+      "free_storage_gb": "7168",
+      "vm_cluster_count": "1",
+      "time_created": "2025-02-20",
+      "vm_clusters": [
+        {
+          "name": "exs-vmc-01",
+          "vm_cluster_id": "ocid1.exascalevmcluster.oc1.iad.example0001",
+          "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+          "compartment_name": "example-compartment",
+          "vault_id": "ocid1.exascalestoragevault.oc1.iad.example0001",
+          "lifecycle_state": "AVAILABLE",
+          "cpu_core_count": "16",
+          "memory_gb": "360",
+          "node_count": "2",
+          "gi_version": "23.4.0.0.0",
+          "system_version": "23.1.20.0.0",
+          "time_created": "2025-03-01",
+          "db_homes": [
+            {
+              "name": "exs-dbhome1",
+              "db_version": "23.4.0.0.0",
+              "databases": [
+                {
+                  "name": "EXSDB",
+                  "db_id": "ocid1.database.oc1.iad.example0005",
+                  "db_unique_name": "EXSDB_unq",
+                  "lifecycle_state": "AVAILABLE",
+                  "character_set": "AL32UTF8 / AL16UTF16",
+                  "dg_role": "PRIMARY",
+                  "dg_protection_mode": "MAXIMUM_PERFORMANCE",
+                  "dg_transport_type": "ASYNC",
+                  "dg_apply_lag": "0 seconds",
+                  "encryption": "Oracle-managed",
+                  "backup_enabled": "True",
+                  "full_backup_day": "SUNDAY",
+                  "backup_window": "SLOT_TWO",
+                  "full_backup_window": "SLOT_THREE",
+                  "recovery_window_days": "30",
+                  "backup_destination": "OBJECT_STORE",
+                  "data_storage_gb": "N/A",
+                  "reco_storage_gb": "N/A",
+                  "redo_storage_gb": "N/A",
+                  "connection_strings": {
+                    "cdbDefault": "db05.example.com:1521/EXSDB_unq.example.com"
+                  },
+                  "pdbs": [
+                    {
+                      "name": "EXSDB_PDB1",
+                      "lifecycle_state": "AVAILABLE",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    },
+                    {
+                      "name": "EXSDB_PDB2",
+                      "lifecycle_state": "AVAILABLE",
+                      "open_mode": "READ WRITE",
+                      "is_restricted": "False",
+                      "node_open_modes": "READ WRITE",
+                      "encryption": "Oracle-managed",
+                      "connection_strings": {}
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "autonomous_vm_clusters": [
+    {
+      "name": "avm-cluster-01",
+      "region": "us-ashburn-1",
+      "avm_cluster_id": "ocid1.cloudautonomousvmcluster.oc1.iad.example0001",
+      "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+      "compartment_name": "example-compartment",
+      "exadata_infra_id": "ocid1.cloudexadatainfrastructure.oc1.iad.example0001",
+      "lifecycle_state": "AVAILABLE",
+      "cpu_core_count": "32",
+      "memory_size_in_gbs": "330",
+      "available_cpus": "24",
+      "time_created": "2025-03-10",
+      "containers": [
+        {
+          "name": "acd-01",
+          "container_id": "ocid1.autonomouscontainerdatabase.oc1.iad.example0001",
+          "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+          "compartment_name": "example-compartment",
+          "lifecycle_state": "AVAILABLE",
+          "db_version": "19.22.0.1",
+          "compute_model": "ECPU",
+          "available_cpus": "24",
+          "total_cpus": "32",
+          "time_created": "2025-03-15",
+          "avm_cluster_id": "ocid1.cloudautonomousvmcluster.oc1.iad.example0001",
+          "databases": [
+            {
+              "name": "adb-dedicated-01",
+              "region": "us-ashburn-1",
+              "db_id": "ocid1.autonomousdatabase.oc1.iad.example0001",
+              "db_name": "ADBDED01",
+              "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+              "compartment_name": "example-compartment",
+              "db_workload": "OLTP",
+              "lifecycle_state": "AVAILABLE",
+              "db_version": "19c",
+              "cpu_core_count": "2",
+              "compute_count": "8",
+              "compute_model": "ECPU",
+              "data_storage_size_in_tbs": "1",
+              "allocated_storage_tbs": "0.5",
+              "is_auto_scaling_enabled": false,
+              "is_auto_scaling_for_storage_enabled": false,
+              "is_dedicated": true,
+              "license_model": "LICENSE_INCLUDED",
+              "backup_retention_days": "30",
+              "backup_destination": "OBJECT_STORE",
+              "subnet_id": "",
+              "subnet_name": "adb-subnet",
+              "private_endpoint": "adb-ded.example.com",
+              "private_endpoint_ip": "192.0.2.50",
+              "is_mtls_connection_required": true,
+              "is_access_control_enabled": false,
+              "maintenance_schedule_type": "REGULAR",
+              "time_maintenance_begin": "N/A",
+              "time_maintenance_end": "N/A",
+              "data_safe_status": "REGISTERED",
+              "encryption_type": "ORACLE_MANAGED",
+              "character_set": "AL32UTF8",
+              "open_mode": "READ_WRITE",
+              "availability_domain": "AD-1",
+              "scheduled_operations": [],
+              "connection_strings": {
+                "high": "adb-ded-high.example.com:1522/adbded01_high.example.com"
+              },
+              "db_tools": {},
+              "time_created": "2025-04-01",
+              "container_id": "ocid1.autonomouscontainerdatabase.oc1.iad.example0001",
+              "metrics": null
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "autonomous_databases_serverless": [
+    {
+      "name": "adb-serverless-01",
+      "region": "us-phoenix-1",
+      "db_id": "ocid1.autonomousdatabase.oc1.phx.example0002",
+      "db_name": "ADBSRV01",
+      "compartment_id": "ocid1.compartment.oc1.phx.example0002",
+      "compartment_name": "example-phx-compartment",
+      "db_workload": "DW",
+      "lifecycle_state": "AVAILABLE",
+      "db_version": "23ai",
+      "cpu_core_count": "2",
+      "compute_count": "4",
+      "compute_model": "ECPU",
+      "data_storage_size_in_tbs": "2",
+      "allocated_storage_tbs": "1",
+      "is_auto_scaling_enabled": true,
+      "is_auto_scaling_for_storage_enabled": true,
+      "is_dedicated": false,
+      "license_model": "LICENSE_INCLUDED",
+      "backup_retention_days": "60",
+      "backup_destination": "OBJECT_STORE",
+      "subnet_id": "",
+      "subnet_name": "N/A",
+      "private_endpoint": "N/A",
+      "private_endpoint_ip": "N/A",
+      "is_mtls_connection_required": true,
+      "is_access_control_enabled": true,
+      "maintenance_schedule_type": "EARLY",
+      "time_maintenance_begin": "N/A",
+      "time_maintenance_end": "N/A",
+      "data_safe_status": "NOT_REGISTERED",
+      "encryption_type": "ORACLE_MANAGED",
+      "character_set": "AL32UTF8",
+      "open_mode": "READ_WRITE",
+      "availability_domain": "AD-2",
+      "scheduled_operations": [
+        {
+          "day": "MONDAY",
+          "start": "08:00",
+          "stop": "18:00"
+        }
+      ],
+      "connection_strings": {
+        "low": "adb-srv-low.example.com:1522/adbsrv01_low.example.com"
+      },
+      "db_tools": {
+        "APEX": {
+          "status": "ENABLED",
+          "url": "https://adb-srv.example.com/ords/apex"
+        }
+      },
+      "time_created": "2025-05-01",
+      "container_id": "",
+      "metrics": {
+        "avg_cpu_pct": 12.5,
+        "max_cpu_pct": 47.0,
+        "avg_mem_pct": null,
+        "max_mem_pct": null,
+        "avg_storage_pct": 33.3,
+        "max_storage_gb": 512.0
+      }
+    }
+  ],
+  "base_db_systems": [
+    {
+      "name": "basedb-01",
+      "region": "us-ashburn-1",
+      "system_id": "ocid1.dbsystem.oc1.iad.example0001",
+      "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+      "compartment_name": "example-compartment",
+      "shape": "VM.Standard.E4.Flex",
+      "lifecycle_state": "AVAILABLE",
+      "availability_domain": "AD-1",
+      "cpu_core_count": "4",
+      "memory_size_in_gbs": "64",
+      "node_count": "1",
+      "hostname": "basedb01",
+      "domain": "example.com",
+      "scan_dns_name": "N/A",
+      "database_edition": "ENTERPRISE_EDITION_EXTREME_PERFORMANCE",
+      "license_model": "LICENSE_INCLUDED",
+      "data_storage_size_in_gbs": "256",
+      "reco_storage_size_in_gbs": "256",
+      "time_zone": "UTC",
+      "storage_volume_performance_mode": "BALANCED",
+      "subnet_name": "base-subnet",
+      "maintenance_preference": "NO_PREFERENCE",
+      "maintenance_patching_mode": "ROLLING",
+      "maintenance_window_schedule": "N/A",
+      "time_created": "2025-06-01",
+      "db_homes": [
+        {
+          "name": "base-dbhome1",
+          "db_version": "19.22.0.0.0",
+          "databases": [
+            {
+              "name": "BASEDB",
+              "db_id": "ocid1.database.oc1.iad.example0006",
+              "db_unique_name": "BASEDB_unq",
+              "lifecycle_state": "AVAILABLE",
+              "character_set": "AL32UTF8 / AL16UTF16",
+              "dg_role": "PRIMARY",
+              "dg_protection_mode": "MAXIMUM_PERFORMANCE",
+              "dg_transport_type": "ASYNC",
+              "dg_apply_lag": "0 seconds",
+              "encryption": "Oracle-managed",
+              "backup_enabled": "True",
+              "full_backup_day": "SUNDAY",
+              "backup_window": "SLOT_TWO",
+              "full_backup_window": "SLOT_THREE",
+              "recovery_window_days": "30",
+              "backup_destination": "OBJECT_STORE",
+              "data_storage_gb": "N/A",
+              "reco_storage_gb": "N/A",
+              "redo_storage_gb": "N/A",
+              "connection_strings": {
+                "cdbDefault": "db06.example.com:1521/BASEDB_unq.example.com"
+              },
+              "pdbs": [
+                {
+                  "name": "BASEDB_PDB1",
+                  "lifecycle_state": "AVAILABLE",
+                  "open_mode": "READ WRITE",
+                  "is_restricted": "False",
+                  "node_open_modes": "READ WRITE",
+                  "encryption": "Oracle-managed",
+                  "connection_strings": {}
+                },
+                {
+                  "name": "BASEDB_PDB2",
+                  "lifecycle_state": "AVAILABLE",
+                  "open_mode": "READ WRITE",
+                  "is_restricted": "False",
+                  "node_open_modes": "READ WRITE",
+                  "encryption": "Oracle-managed",
+                  "connection_strings": {}
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "db_nodes": [
+        {
+          "hostname": "basedb01.example.com",
+          "lifecycle_state": "AVAILABLE",
+          "fault_domain": "FAULT-DOMAIN-1",
+          "cpu_core_count": "4",
+          "memory_size_in_gbs": "64",
+          "ip_address": "203.0.113.60",
+          "backup_ip_address": "198.51.100.60",
+          "software_storage_gb": "60"
+        }
+      ],
+      "available_patches": [
+        {
+          "version": "19.27.0.0.0",
+          "description": "Jan 2026 release update",
+          "patch_type": "DB",
+          "last_action": "N/A",
+          "available_actions": "APPLY, PRECHECK",
+          "time_released": "2026-01-20"
+        }
+      ],
+      "patch_history": [
+        {
+          "patch_id": "ocid1.dbpatch.oc1.iad.example0001",
+          "patch_type": "DB",
+          "description": "Oct 2025 release update",
+          "action": "APPLY",
+          "lifecycle_state": "SUCCEEDED",
+          "time_started": "2025-10-20 01:00",
+          "time_ended": "2025-10-20 01:45"
+        }
+      ],
+      "available_upgrades": [
+        {
+          "component": "GI",
+          "os_version": "N/A",
+          "gi_version": "23.4.0.0.0"
+        }
+      ],
+      "upgrade_history": [
+        {
+          "action": "PRECHECK",
+          "lifecycle_state": "SUCCEEDED",
+          "time_started": "2025-11-01 01:00",
+          "time_ended": "2025-11-01 01:20"
+        }
+      ],
+      "metrics": {
+        "avg_cpu_pct": 8.0,
+        "max_cpu_pct": 30.5,
+        "avg_mem_pct": null,
+        "max_mem_pct": null,
+        "avg_storage_pct": 44.0,
+        "max_storage_gb": 210.0
+      }
+    }
+  ],
+  "costs": {
+    "by_compartment": [
+      {
+        "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+        "compartment_name": "example-compartment",
+        "sku_part_number": "B90777",
+        "sku_name": "Exadata Cloud Infrastructure - ECPU",
+        "service": "DATABASE",
+        "cost_daily": 12.34,
+        "cost_30d": 370.2,
+        "currency": "USD"
+      },
+      {
+        "compartment_id": "ocid1.compartment.oc1.iad.example0001",
+        "compartment_name": "example-compartment",
+        "sku_part_number": "B90778",
+        "sku_name": "Exadata Storage Server",
+        "service": "DATABASE",
+        "cost_daily": 2.5,
+        "cost_30d": 75.0,
+        "currency": "USD"
+      }
+    ],
+    "by_resource": [
+      {
+        "resource_id": "ocid1.cloudexadatainfrastructure.oc1.iad.example0001",
+        "currency": "USD",
+        "daily": {
+          "Infrastructure": 10.0,
+          "Storage": 2.5,
+          "Database/OCPUs": 0.0
+        },
+        "30d": {
+          "Infrastructure": 300.0,
+          "Storage": 75.0,
+          "Database/OCPUs": 0.0
+        }
+      },
+      {
+        "resource_id": "ocid1.cloudvmcluster.oc1.iad.example0001",
+        "currency": "USD",
+        "daily": {
+          "Infrastructure": 0.0,
+          "Storage": 0.0,
+          "Database/OCPUs": 2.34
+        },
+        "30d": {
+          "Infrastructure": 0.0,
+          "Storage": 0.0,
+          "Database/OCPUs": 70.2
+        }
+      }
+    ]
+  }
 }

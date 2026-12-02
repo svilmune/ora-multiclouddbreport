@@ -114,7 +114,10 @@ def test_exit_4_writes_issues_only_report(dbx, monkeypatch, tmp_path):
     assert result.exit_code == 4, result.stderr
     data = report(tmp_path)
     assert data["scan_issues"]
-    assert data["data"] == []
+    assert data["scan_complete"] is False
+    assert all(data[k] == [] for k in ("exadata_infrastructures", "exascale_vaults",
+                                       "autonomous_vm_clusters", "autonomous_databases_serverless",
+                                       "base_db_systems"))
 
 
 def test_exit_0_when_tenancy_is_empty(dbx, monkeypatch, tmp_path):
@@ -295,7 +298,7 @@ def vm_cluster_denied_db():
 def _assert_infra_kept_without_clusters(result, tmp_path):
     assert result.exit_code == 3, result.stderr
     data = report(tmp_path)
-    [infra] = data["data"]
+    [infra] = data["exadata_infrastructures"]
     assert infra["infra_id"] == INFRA_ID
     assert infra["vm_clusters"] == []
     [issue] = data["scan_issues"]
@@ -333,7 +336,7 @@ def test_ocid_collection_failure_is_recorded_not_raised(dbx, monkeypatch, tmp_pa
                       args=["--ocid", INFRA_ID, "--format", "json", "--output", "out.json"])
     assert result.exit_code == 4, result.stderr
     data = report(tmp_path)
-    assert data["data"] == []
+    assert data["exadata_infrastructures"] == []
     [issue] = data["scan_issues"]
     assert (issue["service"], issue["operation"], issue["scope"], issue["status"],
             issue["region"]) == ("exadata", "collect_infrastructure", INFRA_ID, "timeout",

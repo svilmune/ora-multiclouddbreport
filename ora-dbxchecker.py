@@ -156,6 +156,7 @@ log = logging.getLogger("ora-dbxchecker")
 DATE_FORMAT = "%d-%b-%Y"
 MAX_WORKERS = 8
 VERSION = "3.0.dev0"
+SCHEMA_VERSION = "3.0"  # version of the JSON report layout
 
 GOOD_STATES = {"AVAILABLE", "READ_WRITE"}
 BAD_STATES = {"STOPPED", "TERMINATED", "FAILED"}
@@ -743,6 +744,37 @@ def _issues_lead(issues: "ScanIssueLog") -> str:
 
 def _has_cost_issue(issues: "ScanIssueLog | None") -> bool:
     return issues is not None and any(i.service == "costs" for i in issues.items())
+
+
+COSTS_NOT_REQUESTED = "not_requested"
+COSTS_INCLUDED = "included"
+COSTS_PARTIAL = "partial"
+COSTS_UNAVAILABLE = "unavailable"
+
+
+def _costs_status(cost_map: dict | None, resource_cost_map: dict | None,
+                  issues: "ScanIssueLog | None") -> str:
+    """Say whether cost data is in the report: not requested, included, partial or unavailable."""
+    has_data = bool(cost_map) or bool(resource_cost_map)
+    if _has_cost_issue(issues):
+        return COSTS_PARTIAL if has_data else COSTS_UNAVAILABLE
+    if cost_map is None and resource_cost_map is None:
+        return COSTS_NOT_REQUESTED
+    return COSTS_INCLUDED
+
+
+def _report_generated() -> str:
+    """UTC timestamp for the JSON and CSV reports, for example 2026-12-02T10:00:00+00:00."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _resource_cost_rows(resource_cost_map: dict | None) -> list[dict]:
+    """One row per resource, sorted by resource id; None gives no rows."""
+    return [
+        {"resource_id": rid, "currency": entry["currency"],
+         "daily": entry["daily"], "30d": entry["30d"]}
+        for rid, entry in sorted((resource_cost_map or {}).items())
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -5067,15 +5099,29 @@ def _json_serializer(obj):
 
 def render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems,
                 output_file: str | None, tenancy_name: str = "",
-                issues: "ScanIssueLog | None" = None):
+                issues: "ScanIssueLog | None" = None, cost_map: dict | None = None,
+                resource_cost_map: dict | None = None):
     payload = {
+        "schema_version": SCHEMA_VERSION,
+        "tool_version": VERSION,
         "tenancy": tenancy_name or None,
-        "generated": datetime.now().strftime("%d-%b-%Y %H:%M:%S"),
-        "data": [asdict(i) for i in infras],
+        "generated": _report_generated(),
     }
     if issues is not None:
         payload["scan_complete"] = len(issues) == 0
         payload["scan_issues"] = [asdict(i) for i in issues.items()]
+    payload.update({
+        "costs_status": _costs_status(cost_map, resource_cost_map, issues),
+        "exadata_infrastructures": [asdict(i) for i in infras],
+        "exascale_vaults": [asdict(v) for v in exascale_vaults],
+        "autonomous_vm_clusters": [asdict(c) for c in avm_clusters],
+        "autonomous_databases_serverless": [asdict(d) for d in adb_serverless],
+        "base_db_systems": [asdict(b) for b in base_systems],
+        "costs": {
+            "by_compartment": [asdict(e) for entries in (cost_map or {}).values() for e in entries],
+            "by_resource": _resource_cost_rows(resource_cost_map),
+        },
+    })
     content = json.dumps(payload, indent=2, default=_json_serializer)
     if output_file:
         with open(output_file, "w", encoding="utf-8") as f:
@@ -6653,7 +6699,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
         sys.exit(1)
 
     tenancy_id = oci_config.get("tenancy")
-    cost_map: dict = {}  # compartment_id → list[CostEntry]; populated when --include-costs
+    cost_map: dict | None = None  # compartment_id → list[CostEntry]; a dict once --include-costs runs
 
     # Fetch tenancy name for reports
     tenancy_name = ""
@@ -6820,7 +6866,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
             )
             sys.exit(1)
 
-    resource_cost_map: dict = {}  # resource_id → per-category costs; populated with --include-costs
+    resource_cost_map: dict | None = None  # resource_id → per-category costs; a dict once --include-costs runs
     if include_costs:
         if not tenancy_id:
             err_console.print("[yellow]Warning:[/yellow] Cannot fetch costs — tenancy OCID unknown.")
@@ -6862,7 +6908,8 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                    tenancy_name=tenancy_name)
     elif fmt == "json":
         render_json(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
-                    tenancy_name=tenancy_name, issues=issues)
+                    tenancy_name=tenancy_name, issues=issues, cost_map=cost_map,
+                    resource_cost_map=resource_cost_map)
     elif fmt == "xlsx":
         render_xlsx(infras, exascale_vaults, avm_clusters, adb_serverless, base_systems, output_file,
                     tenancy_name=tenancy_name, cost_map=cost_map, resource_cost_map=resource_cost_map,

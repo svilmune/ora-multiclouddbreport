@@ -220,7 +220,36 @@ Flat record-oriented format with a `RecordType` discriminator in column 1:
 
 ### JSON
 
-Full data model serialized via `dataclasses.asdict()`. Datetimes rendered as ISO strings. Suitable for programmatic consumption and further processing.
+Full data model serialized via `dataclasses.asdict()`, one top-level key per resource type. Datetimes are rendered as ISO strings. Suitable for programmatic consumption and further processing.
+
+Top-level keys, in this order:
+
+| Key | Content |
+|-----|---------|
+| `schema_version` | Version of this JSON layout (`"3.0"`) |
+| `tool_version` | Version of the tool that wrote the report |
+| `tenancy` | Tenancy name, or `null` |
+| `generated` | UTC timestamp, for example `2026-12-02T10:00:00+00:00` |
+| `scan_complete` | `true` when no OCI call failed (only when scan issues are tracked) |
+| `scan_issues` | The failed OCI calls (only when scan issues are tracked) |
+| `costs_status` | Whether cost data is in the report; see below |
+| `exadata_infrastructures` | Exadata infrastructures, with VM clusters, databases and metrics nested |
+| `exascale_vaults` | Exascale storage vaults and their VM clusters |
+| `autonomous_vm_clusters` | Cloud Autonomous VM clusters |
+| `autonomous_databases_serverless` | Serverless Autonomous Databases |
+| `base_db_systems` | Base Database systems, including upgrades and patches |
+| `costs` | `{"by_compartment": [...], "by_resource": [...]}`; both lists are empty unless costs were collected |
+
+Dedicated Autonomous Databases are nested under `autonomous_vm_clusters[].containers[].databases[]`, not listed at the top level.
+
+`costs_status` is one of:
+
+- `not_requested`: `--include-costs` was not passed.
+- `included`: cost data was collected without errors.
+- `partial`: some cost data was collected, but a cost call failed (see `scan_issues`).
+- `unavailable`: costs were requested or a cost call failed, and no cost data was collected.
+
+The 2.x `data` key is gone: use `exadata_infrastructures`. Consumers should check `schema_version`.
 
 ### XLSX (Excel)
 
