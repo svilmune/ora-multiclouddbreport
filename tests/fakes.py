@@ -45,17 +45,19 @@ class FakeClient:
         if name.startswith("_"):
             raise AttributeError(name)
         if name in self._methods:
-            return self._wrap(self._methods[name])
+            return self._wrap(name, self._methods[name])
         if name.startswith("list_"):
             return lambda *a, **kw: ok([])
         raise AttributeError(f"FakeClient has no configured method {name!r}")
 
     @staticmethod
-    def _wrap(spec):
+    def _wrap(name, spec):
         def call(*args, **kwargs):
             if callable(spec):
                 return spec(*args, **kwargs)
             key = kwargs.get("compartment_id", args[0] if args else None)
+            if key not in spec:
+                raise KeyError(f"FakeClient.{name}: no response for {key!r}")
             result = spec[key]
             if isinstance(result, BaseException):
                 raise result

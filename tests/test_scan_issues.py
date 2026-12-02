@@ -2,7 +2,10 @@ import threading
 
 import pytest
 
-from fakes import circuit_open, connect_timeout, connection_error, read_timeout, service_error
+import oci
+
+from fakes import (FakeClient, circuit_open, connect_timeout, connection_error, ok, read_timeout,
+                   service_error)
 
 
 def test_status_of_service_error(dbx):
@@ -49,6 +52,43 @@ def test_summary_groups_by_service_operation_status(dbx):
     assert rows[1]["status"] == "timeout" and rows[1]["count"] == 1
 
 
+def test_message_trimmed_for_non_service_error(dbx):
+    message = dbx._issue_message(RuntimeError("x" * 400))
+    assert len(message) <= 300
+    assert message.startswith("RuntimeError: ")
+
+
+class _CountingLock:
+    """Wraps a lock and counts how often it is entered."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.entered = 0
+
+    def __enter__(self):
+        self.entered += 1
+        return self._inner.__enter__()
+
+    def __exit__(self, *exc):
+        return self._inner.__exit__(*exc)
+
+
+def test_log_methods_take_the_lock(dbx):
+    log = dbx.ScanIssueLog()
+    log._lock = counting = _CountingLock(log._lock)
+
+    def entries(call):
+        before = counting.entered
+        call()
+        return counting.entered - before
+
+    assert entries(lambda: log.record(service_error(404), service="adb",
+                                      operation="list_autonomous_databases",
+                                      region="us-ashburn-1", scope="c1")) >= 1
+    assert entries(log.items) >= 1
+    assert entries(log.summary) >= 1
+
+
 def test_log_is_thread_safe(dbx):
     log = dbx.ScanIssueLog()
 
@@ -75,11 +115,13 @@ def test_exit_code_for(dbx, n_issues, resources, expected):
 
 
 def test_fake_client_behaviour():
-    from fakes import FakeClient, ok
     c = FakeClient(get_x={"a": ok(1), "b": service_error(404)}, list_y=lambda **kw: ok([2]))
     assert c.get_x("a").data == 1
-    with pytest.raises(Exception):
+    with pytest.raises(oci.exceptions.ServiceError):
         c.get_x(compartment_id="b")
+    with pytest.raises(KeyError) as missing:
+        c.get_x("zzz")
+    assert missing.value.args[0] == "FakeClient.get_x: no response for 'zzz'"
     assert c.list_y().data == [2]
     assert c.list_other().data == []
     with pytest.raises(AttributeError):

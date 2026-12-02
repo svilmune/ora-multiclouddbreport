@@ -157,3 +157,16 @@ def test_cost_note_precedes_partial_data(dbx, tmp_path):
     assert body.index(COST_NOTE) < body.index('<div class="cost-compartment">')
     ws = openpyxl.load_workbook(_render(dbx, tmp_path, "xlsx", model, log, costs=costs))["Costs"]
     assert ws["A1"].value == COST_NOTE and ws["A3"].value is not None
+
+
+@PDF_ONLY_MACOS
+def test_empty_log_pdf_says_complete(dbx, tmp_path, monkeypatch):
+    from fpdf import FPDF
+    captured = []
+    real_output = FPDF.output
+    monkeypatch.setattr(FPDF, "output",
+                        lambda self, *a, **k: (captured.append(self), real_output(self, *a, **k))[1])
+    model = build_sample_model(dbx)
+    dbx.render_pdf(*_args(model), str(tmp_path / "o.pdf"), tenancy_name="t",
+                   issues=dbx.ScanIssueLog())
+    assert "Scan issues" in [s.name for s in captured[0]._outline]

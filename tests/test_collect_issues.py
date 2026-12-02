@@ -2,6 +2,8 @@
 import io
 from types import SimpleNamespace
 
+import pytest
+
 from rich.console import Console
 
 from fakes import FakeClient, circuit_open, ok, read_timeout, service_error
@@ -242,26 +244,30 @@ def _db_system():
                  storage_volume_performance_mode="BALANCED")
 
 
-def test_basedb_unsupported_400_is_not_an_issue(dbx):
+BASEDB_OPERATIONS = ["list_db_nodes", "list_db_system_patches",
+                     "list_db_system_patch_history_entries", "list_db_system_upgrades",
+                     "list_db_system_upgrade_history_entries"]
+
+
+@pytest.mark.parametrize("operation", BASEDB_OPERATIONS)
+@pytest.mark.parametrize("error,expected_status", [
+    (service_error(400), None),       # unsupported for this system: not an issue
+    (service_error(403), "403"),
+    (read_timeout(), "timeout"),
+])
+def test_basedb_per_system_call_failures(dbx, operation, error, expected_status):
     issues = dbx.ScanIssueLog()
     db = FakeClient(list_db_systems={COMP_ID: ok([_db_system()])},
-                    list_db_system_patches=raises(service_error(400)))
+                    **{operation: raises(error)})
     systems = dbx.collect_base_db(db, FakeClient(), [COMP_ID], {}, quiet_console(),
                                   region=REGION, issues=issues)
     assert len(systems) == 1
-    assert len(issues) == 0
-
-
-def test_basedb_denied_patches_recorded(dbx):
-    issues = dbx.ScanIssueLog()
-    db = FakeClient(list_db_systems={COMP_ID: ok([_db_system()])},
-                    list_db_system_patches=raises(service_error(403)))
-    systems = dbx.collect_base_db(db, FakeClient(), [COMP_ID], {}, quiet_console(),
-                                  region=REGION, issues=issues)
-    assert len(systems) == 1
+    if expected_status is None:
+        assert len(issues) == 0
+        return
     issue = _only_issue(issues)
     assert (issue.service, issue.operation, issue.status, issue.scope) == (
-        "basedb", "list_db_system_patches", "403", SYSTEM_ID)
+        "basedb", operation, expected_status, SYSTEM_ID)
 
 
 def test_metrics_denied_recorded_once_per_resource(dbx):
@@ -327,3 +333,69 @@ def test_legacy_shape_retry_without_filter_still_finds_clusters(dbx):
                       comp_name_map={COMP_ID: "comp"}).collect_infrastructure(
         INFRA_ID, COMP_ID, region=REGION)
     assert [c.vm_cluster_id for c in infra.vm_clusters] == [VM_ID]
+
+
+# -- Phase 1 follow-ups (R17) --------------------------------------------------
+
+def test_vm_cluster_future_failure_is_recorded_and_infra_kept(dbx, monkeypatch):
+    issues = dbx.ScanIssueLog()
+    vm_ok = Model(id="ocid1.cloudvmcluster.oc1..fakeok", display_name="vm-ok",
+                  lifecycle_state="AVAILABLE")
+    vm_bad = Model(id="ocid1.cloudvmcluster.oc1..fakebad", display_name="vm-bad",
+                   lifecycle_state="AVAILABLE")
+    db = FakeClient(
+        get_cloud_exadata_infrastructure=lambda *a, **kw: ok(
+            Model(id=INFRA_ID, shape="Exadata.X9M")),
+        list_cloud_vm_clusters=lambda **kw: ok([vm_ok, vm_bad]))
+    c = collector(dbx, issues, db=db, skip_db_info=True, comp_name_map={COMP_ID: "comp"})
+    real = c._collect_vm_cluster
+
+    def flaky(vm, infra_id, compartment_id):
+        if vm.id == vm_bad.id:
+            raise RuntimeError("boom")
+        return real(vm, infra_id, compartment_id)
+
+    monkeypatch.setattr(c, "_collect_vm_cluster", flaky)
+    infra = c.collect_infrastructure(INFRA_ID, COMP_ID, region=REGION)
+    assert [v.vm_cluster_id for v in infra.vm_clusters] == [vm_ok.id]
+    issue = _only_issue(issues)
+    assert (issue.operation, issue.status, issue.scope) == (
+        "collect_vm_cluster", "error", vm_bad.id)
+
+
+@pytest.mark.parametrize("func_name", ["collect_costs", "collect_resource_costs"])
+def test_second_cost_query_failure_returns_empty_and_records_once(dbx, func_name):
+    calls = []
+
+    def usage_call(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            return ok(SimpleNamespace(items=[]))
+        raise service_error(403)
+
+    issues = dbx.ScanIssueLog()
+    usage = FakeClient(request_summarized_usages=usage_call)
+    result = getattr(dbx, func_name)(usage, "ocid1.tenancy.oc1..faketenancy", issues=issues)
+    assert len(calls) == 2
+    assert result == {}
+    _only_issue(issues)
+
+
+def test_legacy_shape_unfiltered_retry_denied_is_recorded_once(dbx):
+    issues = dbx.ScanIssueLog()
+
+    def list_vms(**kw):
+        if "cloud_exadata_infrastructure_id" in kw:
+            return ok([])
+        raise service_error(403)
+
+    db = FakeClient(
+        get_cloud_exadata_infrastructure=lambda *a, **kw: ok(
+            Model(id=INFRA_ID, shape="Exadata.Quarter2.92")),
+        list_cloud_vm_clusters=list_vms)
+    infra = collector(dbx, issues, db=db, comp_name_map={COMP_ID: "comp"}).collect_infrastructure(
+        INFRA_ID, COMP_ID, region=REGION)
+    assert infra.vm_clusters == []
+    assert infra.notes == ""
+    issue = _only_issue(issues)
+    assert (issue.operation, issue.status, issue.scope) == ("list_cloud_vm_clusters", "403", INFRA_ID)

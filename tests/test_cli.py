@@ -340,3 +340,25 @@ def test_ocid_collection_failure_is_recorded_not_raised(dbx, monkeypatch, tmp_pa
     assert (issue["service"], issue["operation"], issue["scope"], issue["status"],
             issue["region"]) == ("exadata", "collect_infrastructure", INFRA_ID, "timeout",
                                  FAKE_REGION)
+
+
+def test_cost_boundary_prints_trimmed_message(dbx, monkeypatch, tmp_path):
+    def boom(*a, **kw):
+        raise RuntimeError("x" * 400)
+
+    result = run_main(monkeypatch, tmp_path, identity=FakeClient(**IDENTITY), db=one_infra_db(),
+                      usage=FakeClient(request_summarized_usages=boom),
+                      args=["--tenancy", "--type", "exadata", "--include-costs",
+                            "--format", "json", "--output", "out.json"])
+    flat = "".join(result.stderr.split())  # Rich wraps stderr at the console width
+    assert result.exit_code == 3, result.stderr
+    assert "Costdataunavailable:RuntimeError:" in flat
+    assert "x" * 301 not in flat
+
+
+def test_exit_4_text_report_goes_to_stdout(dbx, monkeypatch, tmp_path):
+    ident, db = denied_tenancy(2)
+    result = run_main(monkeypatch, tmp_path, identity=ident, db=db,
+                      args=["--tenancy", "--type", "exadata", "--format", "text"])
+    assert result.exit_code == 4, result.stderr
+    assert "Scan issues" in result.stdout

@@ -138,6 +138,7 @@ from circuitbreaker import CircuitBreakerError  # oci dependency
 from oci.pagination import list_call_get_all_results
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from rich.table import Table
@@ -1900,7 +1901,7 @@ def collect_metrics(mon_client, compartment_id: str, resource_id: str,
             )
             pts = [dp.value for md in resp.data for dp in md.aggregated_datapoints]
             return pts
-        except OCI_CALL_ERRORS as e:
+        except OCI_CALL_ERRORS as e:  # scan-issue: ignore (records the first failure per resource; repeats are the same failure)
             log.debug("Metrics query failed for %s: %s", resource_id, _issue_message(e))
             if not recorded:
                 recorded = True
@@ -6940,7 +6941,7 @@ def main(ocid, compartment, tenancy, fmt, output_file, nodbinfo, profile, auth, 
                     f"{len(resource_cost_map)} resource(s)"
                 )
             except Exception as e:  # the one boundary: records, so an OCI status is kept
-                err_console.print(f"[yellow]Warning:[/yellow] Cost data unavailable: {e}")
+                err_console.print(f"[yellow]Warning:[/yellow] Cost data unavailable: {escape(_issue_message(e))}")
                 issues.record(e, service="costs", operation="cost aggregation",
                               region="global", scope="tenancy")
                 cost_map = {}
